@@ -7,10 +7,15 @@
 @Date    : 2026/1/10 21:15
 @Function:
     FastAPI 应用入口（folio agent-server，:8002）
-    里程碑：M1 沙箱基线（本文件暂无业务路由，仅健康检查 + 沙箱生命周期）
+    里程碑：M1 沙箱基线 + M2 首页 loop 已完成（业务路由经 api.routes 挂载：
+    /api/v1/chat/ws 对话、/api/v1/sessions 会话、/api/v1/files 与 /api/v1/uploads
+    附件工作空间、/api/v1/models 模型清单）；M3 DIY、M4 护栏未开始。
+    本文件只负责应用装配：lifespan（MySQL → MongoDB → 沙箱进程池 → 工作空间清理任务）、
+    CORS、健康检查（/health 与 /api/v1/health，含沙箱池状态与 sidecar 运行身份）。
 @Modify History:
     2026-10-02 重写：端口 8001→8002（架构方案 D8）、清理旧业务（mineru/storage）、
               lifespan 接入沙箱进程池
+    2026-11-26 文档字符串对齐现状（此前仍写"暂无业务路由"）
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
@@ -33,7 +38,7 @@ app_version = "0.2.0"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：MySQL → MongoDB → 沙箱进程池 → 路由打印"""
+    """应用生命周期：MySQL → MongoDB → 沙箱进程池 → 工作空间清理任务；关闭时逆序释放"""
     # 1. MySQL（agent_session 会话元信息；失败不阻断启动——对话流式不依赖库）
     try:
         from db.mysql.connection import get_mysql_manager
