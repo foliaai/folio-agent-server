@@ -26,6 +26,12 @@ from urllib.parse import urlsplit
 
 import tldextract  # type: ignore
 
+# 离线实例：只用包内自带的快照，不联网、不写磁盘缓存。默认实例在没有可写缓存目录时，
+# 每个新进程首次调用都会去拉 publicsuffix.org（实测 0.01s → 1.74s，网络被黑洞时更久）——
+# 而 sidecar 以 nobody 运行且没有 HOME，正是这种情况。allowlist 是安全检查，
+# 不该依赖出网，更不该让一次判定去等待外站。
+_extract = tldextract.TLDExtract(suffix_list_urls=(), fallback_to_snapshot=True)
+
 
 def _extract_host(url: str) -> Optional[Tuple[str, str, Optional[int]]]:
     """
@@ -101,7 +107,7 @@ def check_url(url: str, allowlist: List[str]) -> Tuple[bool, str]:
     if not allowlist:
         return False, "empty_allowlist"
 
-    host_reg = tldextract.extract(hostname)
+    host_reg = _extract(hostname)
     registered = host_reg.top_domain_under_public_suffix or ""
     if not registered:
         return False, "unregistrable_host"

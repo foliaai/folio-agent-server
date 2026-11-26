@@ -13,7 +13,10 @@
     fuel 计量为 Wasmtime 独有能力，此路径 fuel_used 恒 0（CPU 靠墙钟兜底）。
     网络：用户代码无 sockets（Pyodide 天然），pyodide.http 被 runner 禁用，
     唯一出口 folio_fetch 经 stdin/stdout 转发回本引擎 → HostContext。
+    进程硬化：node 只拿白名单环境变量（不可信代码看不到 API 的密钥）；
+    V8 禁止由字符串生成代码（见 _V8_HARDENING_FLAGS）。
 @Modify History:
+    2026-11-26 V8 禁字符串代码生成 + runner 环境白名单（沙箱逃逸修复，见沙箱实现详解 §6.9）
 
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
@@ -34,8 +37,18 @@ from src.sandbox.contracts import (
     SandboxRequest,
     SandboxResult,
 )
+from src.sandbox.privilege import build_runner_env
 from src.sandbox.sidecar.engines.base import BaseEngine
 from src.sandbox.sidecar.hostfuncs import HostContext
+
+
+# V8 硬化：禁止一切"由字符串生成代码"——eval / new Function / 字符串里的 import()。
+# runner.js 的 delete globalThis.process 只是把引用从全局上摘掉，不是边界：实测
+# Python 侧 js.Function("return import('node:process')") 就能把它拿回来，进而
+# child_process.execSync 执行任意命令、读全部环境变量与宿主文件。
+# 这个开关由引擎强制，与构造器从哪条路拿到无关（Buffer.constructor === Function 同样被拦）。
+# 不能换成 Node 权限模型（--permission）：Pyodide 初始化自己就要 process.binding。
+_V8_HARDENING_FLAGS = ("--disallow-code-generation-from-strings",)
 
 
 # Pyodide 运行时余量：启动地板实测 192MB 仍 OOM、256MB 通过，但运行期 V8 GC/结果序列化
@@ -86,7 +99,12 @@ class PyodideEngine(BaseEngine):
         # 用 memory_limit_mb 直配会误杀正常执行；Python 侧的真实限制靠 RLIMIT_DATA（Linux）
         # 与 wasm 堆编译期上限（2GB）。64MB 默认档下给 256MB JS 堆余量。
         node_heap_mb = max(256, limits.memory_limit_mb)
-        cmd = [self._node_bin, f"--max-old-space-size={node_heap_mb}", "runner.js"]
+        cmd = [
+            self._node_bin,
+            *_V8_HARDENING_FLAGS,
+            f"--max-old-space-size={node_heap_mb}",
+            "runner.js",
+        ]
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -96,6 +114,7 @@ class PyodideEngine(BaseEngine):
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                env=build_runner_env(),  # 不传 env = 原样继承 sidecar 的环境给不可信代码
                 preexec_fn=_linux_data_limit(limits.memory_limit_mb),
             )
         except OSError as e:

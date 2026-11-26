@@ -10,9 +10,17 @@
  *   → {"type":"net-result", seq, ok, status, body, error}
  *   ← {"type":"done", ok, stdout, stderr, resultCode, error}
  *
- * 安全硬化（在用户代码执行前完成）：
+ * 安全硬化（在用户代码执行前完成）。这一层降低误伤；真正的边界在它外面两层：
+ *   - 引擎层：V8 开关 --disallow-code-generation-from-strings（pyodide_engine 下发），
+ *     封掉 eval / new Function / 字符串里的 import()。只靠下面的 delete globalThis.process
+ *     挡不住——Python 侧 js.Function("return import('node:process')") 就能把它拿回来
+ *     （2026-11-26 实测，见 docs/沙箱实现详解.md §6.9）
+ *   - OS 层：sidecar 以 nobody 运行、两级子进程只拿白名单环境变量（src/sandbox/privilege.py）
+ *     ——引擎层失效时的下一道
+ * 本文件做的：
  *   - globalThis.fetch / WebSocket / XMLHttpRequest 置为抛错函数（唯一网络出口是 folio_fetch）
  *   - delete globalThis.process（防 env 泄漏与 process.exit；本进程自留引用）
+ *   - console.* 改道到 stderr 缓冲（console 直写 stdout，而 stdout 是协议通道）
  *   - sys.modules["pyodide.http"] 替换为抛错 stub
  */
 
@@ -74,6 +82,14 @@ if (globalThis.XMLHttpRequest) {
   };
 }
 delete globalThis.process;
+
+// console.* 默认直写 stdout——那是协议通道：用户代码 console.log('{"type":"done",…}')
+// 就能伪造一帧（实测）。统一改道到 stderr 缓冲，随 done 帧回传，仅作诊断。
+for (const level of Object.keys(console)) {
+  if (typeof console[level] === "function") {
+    console[level] = (...args) => appendErr(args.map((a) => String(a)).join(" ") + "\n");
+  }
+}
 
 // 禁 pyodide.http（pyfetch 走浏览器 fetch，绕过 allowlist）
 await pyodide.runPythonAsync(`

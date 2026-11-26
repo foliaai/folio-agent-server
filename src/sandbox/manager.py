@@ -13,7 +13,13 @@
       槽位自动重启（fuel 耗尽会触发 wasmtime C API panic 杀死 sidecar，
       这是上游已知行为，重启兜底）
     - 优雅关闭：drain 后 terminate
+    - 子进程环境只透传白名单（privilege.build_sidecar_env）：API 进程的数据库密码、
+      模型网关 key 不进 sidecar，也就到不了沙箱代码手上
+    - 身份核验：ready 帧的 uid 应为低权限（Linux 上由 root 拉起时 sidecar 自己
+      降到 nobody）；仍是 root 则按启动失败处理（fail-closed）
 @Modify History:
+    2026-11-26 子进程环境白名单 + ready 帧身份核验 + stats 透出 sidecar_uid；
+               启动即死改为立刻报错（原先白等 30s）且启动期 stderr 提到 WARNING
 
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
@@ -29,6 +35,7 @@ from src.sandbox.contracts import (
     SandboxResponse,
     decode_line,
 )
+from src.sandbox.privilege import build_sidecar_env, privilege_drop_expected
 
 
 class SidecarCrashedError(RuntimeError):
@@ -52,28 +59,65 @@ class SidecarProcess:
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self.alive = False
+        self._dead = asyncio.Event()
+        self.uid: Optional[int] = None  # ready 帧上报的运行身份（降权后应为非 root）
 
     async def start(self) -> None:
         # limit：协议帧含 stdout/result，可达数 MB——asyncio StreamReader 默认 64KB
         # 行上限会在大帧上抛 LimitOverrunError，误判 sidecar 死亡
+        # env 只透传白名单：不传 env 就是把 API 进程的整套环境变量（含密钥）交给
+        # sidecar，再原样继承给跑不可信代码的 node 孙进程
         self.proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "src.sandbox.sidecar",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,  # sidecar 日志不混入协议通道
+            env=build_sidecar_env(),
             limit=32 * 1024 * 1024,
         )
         self.alive = True
         # stderr 消费循环：防管道积压阻塞 sidecar，同时给崩溃诊断留痕（曾因 rc=1 无 stderr 排查困难）
         self._stderr_task = asyncio.create_task(self._drain_stderr())
         self._reader_task = asyncio.create_task(self._read_loop())
-        # 等 ready 帧（引擎探测完成），超时视为启动失败
+        # 等 ready 帧（引擎探测完成）；进程提前死亡（降权失败、依赖读不到）立刻报错，超时视为启动失败
         try:
-            await asyncio.wait_for(self._ready.wait(), timeout=30.0)
-            logger.bind(name="sandbox").info(f"{self.name} ready, engines={self.engines}")
+            await asyncio.wait_for(self._await_ready_or_dead(), timeout=30.0)
         except asyncio.TimeoutError:
             await self._kill()
             raise RuntimeError(f"{self.name} failed to become ready in 30s")
+        try:
+            self._verify_identity()
+        except Exception:
+            await self._kill()
+            raise
+        logger.bind(name="sandbox").info(f"{self.name} ready, engines={self.engines}, uid={self.uid}")
+
+    async def _await_ready_or_dead(self) -> None:
+        """等 ready 帧或进程死亡（二者先到为准）"""
+        ready_task = asyncio.ensure_future(self._ready.wait())
+        dead_task = asyncio.ensure_future(self._dead.wait())
+        try:
+            await asyncio.wait({ready_task, dead_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready_task.cancel()
+            dead_task.cancel()
+        if self._dead.is_set():
+            rc = self.proc.returncode if self.proc else "?"
+            raise RuntimeError(f"{self.name} exited before ready (rc={rc}), see its stderr above")
+
+    def _verify_identity(self) -> None:
+        """fail-closed：本应降权的 sidecar 若仍是 root，按启动失败处理——
+        绝不带 root 跑不可信代码"""
+        if self.uid is None:
+            logger.bind(name="sandbox").warning(f"{self.name} did not report uid; privilege level unverified")
+            return
+        if self.uid == 0:
+            if privilege_drop_expected():
+                raise RuntimeError(
+                    f"{self.name} came up as root although a privilege drop was expected; "
+                    "refusing to run untrusted code as root"
+                )
+            logger.bind(name="sandbox").warning(f"{self.name} runs as root (no privilege drop on this platform)")
 
     async def _drain_stderr(self) -> None:
         assert self.proc and self.proc.stderr
@@ -84,7 +128,13 @@ class SidecarProcess:
                     break
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    logger.bind(name="sandbox").debug(f"{self.name} stderr: {text}")
+                    # ready 之前的 stderr 是启动失败的原因（降权失败、依赖读不到），必须在
+                    # INFO 级别可见；ready 之后是逐请求的引擎诊断，留在 DEBUG
+                    log = logger.bind(name="sandbox")
+                    if self._ready.is_set():
+                        log.debug(f"{self.name} stderr: {text}")
+                    else:
+                        log.warning(f"{self.name} stderr: {text}")
         except asyncio.CancelledError:
             pass
 
@@ -101,6 +151,8 @@ class SidecarProcess:
                 ftype = data.get("type")
                 if ftype == "ready":
                     self.engines = data.get("engines", [])
+                    uid = data.get("uid")
+                    self.uid = uid if isinstance(uid, int) else None
                     self._ready.set()
                 elif ftype == "result":
                     fut = self._pending.pop(data.get("id", ""), None)
@@ -114,6 +166,7 @@ class SidecarProcess:
     async def _handle_death(self) -> None:
         """stdout EOF 或读循环异常：sidecar 已死，failed 所有 pending"""
         self.alive = False
+        self._dead.set()
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(SidecarCrashedError(f"{self.name} died during execution"))
@@ -253,5 +306,12 @@ class SidecarManager:
 
     @property
     def stats(self) -> dict:
-        live = sum(1 for s in self._slots if s is not None and s.alive)
-        return {"pool_size": self._pool_size, "alive": live, "busy": sum(1 for s in self._slots if s and s.lock.locked())}
+        live = [s for s in self._slots if s is not None and s.alive]
+        uids = sorted({s.uid for s in live if s.uid is not None})
+        return {
+            "pool_size": self._pool_size,
+            "alive": len(live),
+            "busy": sum(1 for s in live if s.lock.locked()),
+            # 运行身份（/health 透出）：Linux 上由 root 拉起时正常是 65534（nobody）
+            "sidecar_uid": uids[0] if len(uids) == 1 else uids,
+        }

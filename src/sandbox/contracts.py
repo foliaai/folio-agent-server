@@ -113,10 +113,16 @@ class SandboxResponse(BaseModel):
 
 
 class ReadyFrame(BaseModel):
-    """sidecar 启动完成宣告（进程第一条输出）"""
+    """sidecar 启动完成宣告（进程第一条输出）。
+
+    uid/gid 是 sidecar 降权后的运行身份：API 侧据此核验"以低权限运行"
+    确实生效（Linux root 拉起却仍报 uid=0 → 按启动失败处理，fail-closed）。
+    """
 
     type: str = "ready"
     engines: List[str]
+    uid: Optional[int] = None
+    gid: Optional[int] = None
 
 
 class PingFrame(BaseModel):

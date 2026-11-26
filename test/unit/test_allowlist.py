@@ -65,3 +65,29 @@ class TestPrivateHost:
     def test_public_host_not_private(self):
         assert not is_private_host("example.com")
         assert not is_private_host("8.8.8.8")
+
+
+def test_check_url_is_offline_and_writes_nothing(tmp_path, monkeypatch):
+    """allowlist 判定不依赖出网与家目录。
+
+    sidecar 以 nobody 运行且拿不到 HOME（privilege.build_sidecar_env 不透传），
+    tldextract 默认实例在没有可写缓存时每个新进程首调用都会去拉
+    publicsuffix.org（实测 0.01s → 1.74s，网络被黑洞时更久）——安全检查不该等外站。
+    """
+    import socket
+    import time
+    import urllib.request
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TLDEXTRACT_CACHE", str(tmp_path / "tld-cache"))
+
+    def _no_network(*args, **kwargs):
+        raise AssertionError("allowlist 判定不该联网")
+
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+    monkeypatch.setattr(urllib.request, "urlopen", _no_network)
+
+    t0 = time.monotonic()
+    assert check_url("https://api.example.com/v1", ["example.com"]) == (True, "ok")
+    assert time.monotonic() - t0 < 1.0
+    assert list(tmp_path.iterdir()) == []
