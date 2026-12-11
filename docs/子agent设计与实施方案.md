@@ -47,7 +47,7 @@
 | D15 | 吉祥物用 B「软糖小球」 | 12-08 确认 |
 | D16 | 一轮按发生顺序显示：模型在调用工具之前 / 之间说的话，画在它后面那段轨道的上面；最终回答在最后。不再把整轮的思考和工具全堆在正文之上 | 12-08 用户看过本地效果后提出 |
 | D17 | 子 agent 那一行永远露在外面：不进可折叠的推理轨道，不跟着折叠——用了子 agent 就必须让用户看见。它的具体内容（步骤、回答）默认收起，可以展开 | 12-08 用户看过 D16 的效果后提出 |
-| D20 | 知识子 agent 默认用 `deepseek-v4.1-flash`。默认模型配在 AKS（`config.toml [chat] headless_model`），一次性对话轮接口在调用方没带 `model` 时用它；思考档位缺省取该模型在知识库界面的默认档；模型不在清单里时退回后台默认档并告警。agent-server 继续只发 `query` | 12-08 用户确认；依据是对照实验，见 §9.6 |
+| D20 | 知识子 agent 默认用 `deepseek-v4.1-flash`。默认模型配在 AKS（`config.toml [chat] headless_model_preset`，写角色名，具体模型随 AKS 的网关档案走；12-11 起，此前是写死模型 id 的 `headless_model`），一次性对话轮接口在调用方没带 `model` 时用它；思考档位缺省取该模型在知识库界面的默认档；模型不在清单里时退回后台默认档并告警。agent-server 继续只发 `query` | 12-08 用户确认；依据是对照实验，见 §9.6 |
 | D21 | 子 agent 的回答在首页侧先清洗再重排引用编号：`[cN-sM]` 并成 `[cN]`，`[sN]` / `[dN]` 删掉，代码里的不动 | 同上。换模型只是降低概率，清洗才是保证 |
 | D22 | 子 agent 在后台异步执行：工具调用当场返回句柄（`task_id` + "完成后自动通知、不要等、不要编造"），主轮不等后台任务结束。子 agent 的上下文隔离不变（只收到父模型写的那段任务文本） | 12-08 用户："阻塞主对话是我不愿意看到的"，要求学 ZCode 的思路改前后端 |
 | D23 | 后台任务的生命周期归会话（`SessionRuntime`），不归 WS 连接、也不归派发它的那一轮：断连、刷新、切会话照常跑；点主对话框的停止只停当前主回复，不停后台任务 | 同上；刷新 / 切会话后靠 `session.subscribe` → `session.state` 对账恢复 |
@@ -450,7 +450,7 @@ Content-Type: application/json
   "query": "对比 A、B 两份供应商合同的付款条款",
   "knowledge_base_ids": [],          // 可选；空 = 用户全部可读的知识库
   "folder_id": null,                 // 可选
-  "model": null,                     // 可选；null = 服务端配置的默认模型（config.toml [chat] headless_model）
+  "model": null,                     // 可选；null = 服务端配置的默认模型（config.toml [chat] headless_model_preset 指的角色在当前网关下的模型）
   "thinking_level": null             // 可选；null = 该模型在知识库界面的默认档位
 }
 
@@ -488,7 +488,7 @@ data: {"answer": "…[c1]…", "citations": […],
 - 收到第一个 `error` 即结束流，后面不再有 `result`。
 - 鉴权沿用 `get_current_user_id`，没有新的鉴权机制；知识库的按人可见由 AKS 现有判权保证（建会话时校验知识库可读、文件夹归属）。
 - 请求里没有轮数上限和超时参数（D11）：AKS 的对话主循环本来就不设轮数上限，时长也不设，只有客户端断开才会停。
-- **模型**（12-08，D20）：请求带 `model` 时用请求的；没带用 AKS `config.toml [chat] headless_model`（现为 `openai/deepseek/deepseek-v4.1-flash`）。两者都不在 `/api/chat/models` 清单里时退回 `agent_model_preset` 并打警告——换环境后模型名对不上，对话照常能跑。思考档位：请求 > 该模型的默认档位 > `off`。agent-server 目前只发 `query`。
+- **模型**（12-08，D20）：请求带 `model` 时用请求的；没带用 AKS `config.toml [chat] headless_model_preset` 指的角色（`headless`）在当前网关下的模型——ModelNexus 档案是 `openai/deepseek/deepseek-v4.1-flash`，LiteLLM 档案是 `litellm_proxy/deepseek-v4-flash`（12-11 起按角色名配置，各环境代码相同；此前是写死模型 id 的 `headless_model`）。请求里带的、或角色解析出的模型不在 `/api/chat/models` 清单里时退回 `agent_model_preset` 并打警告——对话照常能跑。思考档位：请求 > 该模型的默认档位 > `off`。agent-server 目前只发 `query`。
 
 ### 4.4 给父模型的工具结果
 
@@ -676,7 +676,7 @@ token 预算账本（BudgetLedger）；模型自定义子 agent（第二阶段�
 
 | 仓库 | 新增 | 修改 |
 |---|---|---|
-| AKS | `api/routers/chat/turns.py`、`api/schemas/chat/turn.py`、`src/service/chat/headless_turn_service.py`、`test/service/chat/test_headless_turn.py` | `api/routers/chat/__init__.py`、`api/schemas/chat/__init__.py`、`src/service/chat/types.py`（`skip_title`）、`chat_service.py`（:1437 一行）、`config/config.toml`（12-08：`[chat] headless_model`） |
+| AKS | `api/routers/chat/turns.py`、`api/schemas/chat/turn.py`、`src/service/chat/headless_turn_service.py`、`test/service/chat/test_headless_turn.py` | `api/routers/chat/__init__.py`、`api/schemas/chat/__init__.py`、`src/service/chat/types.py`（`skip_title`）、`chat_service.py`（:1437 一行）、`config/config.toml`（12-08：`[chat] headless_model`；12-11 改为 `[chat] headless_model_preset`，模型挪到两个网关档案的 `[presets.headless]`）、`src/client/llm/client.py`（12-11：`resolve_preset_model`） |
 | agent-server | `src/subagent/`（`profile` `guardrails` `bridge` `runner` `local` + `knowledge/`（`client` `steps` `runner`））、`src/runtime/citations.py`（12-08：`drop_nav_marks`）、`src/utils/http_env.py`、`test/unit/test_subagent_*.py` 七个文件 | `agent_loop.py`、`ws_protocol.py`、`ws/chat.py`、`v1/sessions.py`、`config_manager.py`、`config.toml`、Mongo 模型与仓库、`registry.py`、`external.py`、`test_external_tools.py`（工具清单的断言）、注释若干；删除 `src/tools/builtin/kb_retrieval.py` |
 | web | `lib/agent-subagent.ts`、`lib/agent-flow.ts`（12-08：一轮的段与分块）、`components/agent/subagent/`（`SubagentMascot` `SubagentRow` `SubagentSteps` `SubagentAnswer` `knowledgeToolDisplay` `citationChips`）、`components/agent/CitationSources.tsx` | `lib/agent-chat-types.ts`、`lib/hooks/useAgentChat.ts`、`components/agent/AgentChatPanel.tsx`、`AgentMarkdown.tsx`、`app/globals.css` |
 
@@ -707,7 +707,7 @@ token 预算账本（BudgetLedger）；模型自定义子 agent（第二阶段�
 | —（12-08 用户提出，D17） | 子 agent 的调用在分块时单独成块（`AgentFlowBlock` 的 `kind: "subagent"`），画在轨道外面它实际发生的位置；推理轨道里只剩思考和普通工具，折叠头的"工具调用"次数也不再把它算进去。原来它是轨道里的一行，回答一开始输出就跟着轨道一起折叠，不点开看不到 | 用户原话：子 agent 单独露在外面，永远不被折叠，具体内容默认折叠、可展开 |
 | （同上） | `SubagentRow` 的具体内容（步骤、回答原文、失败原因）在任何状态下都默认收起：有步骤就能展开，进行中、已停止、已完成一样；失败是"展开 · 看原因"，额度用完没有切换 | 原来进行中和已停止时步骤是直接铺在行下面的，只有完成后才收起 |
 | （同上，顺带） | 步骤摘要遇到模型给的参数不是合法 JSON（AKS 存成只有 `_raw` 一个键的残片）时显示"参数不完整" | 实测 `read_image_chunks` 遇到过一次，原来把 `{"chunk_ids": }` 这段残缺原文直接甩在步骤里 |
-| —（12-08 用户确认，D20） | 知识子 agent 默认用 `deepseek-v4.1-flash`。默认值配在 AKS（`[chat] headless_model`）而不是 agent-server：模型名归 AKS 管，agent-server 继续只发 `query`；请求想指定时带 `model` | 用户发现首页的回答里有一串渲染不了的 `[sN]`，直接在知识库界面问却没有。对照实验（§9.6）定到模型：子 agent 走的是 AKS 后台默认档 `qwen3.7-flash`，它调 `skeleton` 后约六成会把章节编号写成 `[sN]`；界面默认的 `deepseek-v4.1-flash` 同样调 `skeleton` 但不这样。只开思考不够 |
+| —（12-08 用户确认，D20） | 知识子 agent 默认用 `deepseek-v4.1-flash`。默认值配在 AKS（`[chat] headless_model_preset`，12-11 起；此前是写死模型 id 的 `headless_model`）而不是 agent-server：模型名归 AKS 管，agent-server 继续只发 `query`；请求想指定时带 `model` | 用户发现首页的回答里有一串渲染不了的 `[sN]`，直接在知识库界面问却没有。对照实验（§9.6）定到模型：子 agent 走的是 AKS 后台默认档 `qwen3.7-flash`，它调 `skeleton` 后约六成会把章节编号写成 `[sN]`；界面默认的 `deepseek-v4.1-flash` 同样调 `skeleton` 但不这样。只开思考不够 |
 | （同上，D21） | agent-server 收到回答先 `drop_nav_marks` 清洗，再重排引用编号 | 换模型只是把概率降下来；清洗才保证首页不露这类标记 |
 
 ### 9.3 验证结果
@@ -829,7 +829,7 @@ token 预算账本（BudgetLedger）；模型自定义子 agent（第二阶段�
 
 **没有验证 / 上线前要注意**：
 
-- prd 走 litellm 档案，模型名和这里不同。上线前要把 AKS `config.toml` 的 `headless_model` 改成 prd 那边的 id；不改的话会退回 `agent_model_preset`（也就是改之前的行为）并打 WARNING，不会不可用。
+- prd 走 litellm 档案，模型名和这里不同。12-11 起默认模型按角色名配置：AKS `config.toml [chat] headless_model_preset = "headless"`，两个档案各绑各的模型（ModelNexus `deepseek/deepseek-v4.1-flash`、LiteLLM `deepseek-v4-flash`），各环境代码相同，上线前不用再改 AKS 的配置（此前要把写死的 `headless_model` 改成 prd 那边的 id）。解析出的模型不在清单里时仍退回 `agent_model_preset` 并打 WARNING，不会不可用。
 - "模型不在清单里退回默认档"只有单测（假清单）覆盖，没有在真实网关上配一个错的模型名试过。
 - 清洗路径在真实链路里没有被触发（deepseek 这几次都没产出导航编号），只有单测覆盖。
 - 知识库对话界面没有改：在那里选 `qwen3.7-flash`，并且它调了 `skeleton`，仍会出现同样的标记。

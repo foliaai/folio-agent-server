@@ -79,7 +79,8 @@ max_concurrent = 3
 # 子 agent 不设轮数上限、不设超时（D11 / D13），所以这里没有这两项。
 # 代码里的硬顶：50 次 / 16 个，配置写得再大也不会越过。
 # 知识子 agent 用哪个模型不在这里配：它跑的是 AKS 的一次性对话轮，
-# 默认模型在 AKS 的 config.toml [chat] headless_model（2026-12-08 起是 deepseek-v4.1-flash）。
+# 默认模型是 AKS config.toml [chat] headless_model_preset 指的角色（headless），
+# 具体模型随 AKS 的网关档案走（2026-12-11 起；此前是写死模型 id 的 headless_model）。
 
 # ==================== 系统配置 ====================
 
