@@ -180,12 +180,16 @@ class EnvManager:
         return self.get("TAVILY_API_KEY")
 
     def get_aks_base_url(self) -> str:
-        """获取知识引擎 AKS 地址（M2 kb_retrieval 工具）"""
+        """获取知识引擎 AKS 地址（知识子 agent 经它查用户的知识库）"""
         return self.get("AKS_BASE_URL", "http://localhost:8000")
 
     def get_skill_service_url(self) -> str:
-        """获取技能服务地址（M4 技能层）"""
+        """获取技能服务地址（MCP 网关 / 技能层）"""
         return self.get("SKILL_SERVICE_URL", "http://localhost:8001")
+
+    def get_mcp_service_token(self) -> str:
+        """获取 MCP 网关内部接口的服务令牌（外部工具；与同环境 skill-service 一致）"""
+        return self.get("MCP_SERVICE_TOKEN", "") or ""
 
     # ==================== 沙箱 ====================
 

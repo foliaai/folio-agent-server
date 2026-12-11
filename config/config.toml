@@ -69,6 +69,18 @@ http_fetch_max_body_mb = 5
 # http_fetch 每日次数配额（per-agent）
 http_fetch_daily_quota = 1000
 
+# ==================== 子 agent（docs/子agent设计与实施方案.md §3.3） ====================
+
+[subagent]
+# 一个会话里最多调用几次子 agent（两个子 agent 合计）；超了本次调用不执行，直接回拒
+max_per_session = 10
+# 同一时刻最多几个子 agent 在跑（两个子 agent 合计、全局）；超出的排队等名额
+max_concurrent = 3
+# 子 agent 不设轮数上限、不设超时（D11 / D13），所以这里没有这两项。
+# 代码里的硬顶：50 次 / 16 个，配置写得再大也不会越过。
+# 知识子 agent 用哪个模型不在这里配：它跑的是 AKS 的一次性对话轮，
+# 默认模型在 AKS 的 config.toml [chat] headless_model（2026-12-08 起是 deepseek-v4.1-flash）。
+
 # ==================== 系统配置 ====================
 
 # 日志配置

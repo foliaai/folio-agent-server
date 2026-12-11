@@ -9,8 +9,9 @@
     平台 WS 帧协议（架构方案 §8.3）。
     AKS 现有帧协议升格为平台协议：agent_apps 与 AKS 各自实现、帧名与载荷
     字段保持一致（对照档 docs/ws-protocol.md，M2 随本文件落档）。
-    agent_apps 新增：subagent.*（M4 扇出透出）、budget.*（M4 护栏透出）、
-    usage 帧。retrieval.* 为 AKS 专属，本服务不发。
+    agent_apps 新增：subagent.*（子 agent 的过程透出，见 docs/子agent设计与实施方案.md）、
+    usage 帧；budget.* 已留位、尚未使用。
+    retrieval.* 为 AKS 专属，本服务不发。
 @Modify History:
 
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
@@ -30,24 +31,31 @@ class ServerFrameType(str, enum.Enum):
     TOOL_CALL_STARTED = "tool_call.started"  # {"index"?, "id", "name"}
     TOOL_CALL_ARGS_DELTA = "tool_call.args_delta"  # {"index"?, "id", "text"}
     TOOL_CALL_COMPLETED = "tool_call.completed"    # {"id", "name", "args", "result_brief", "time_ms"}
-    MESSAGE_DONE = "message.done"            # {"message_id"?, "role", "finish_reason", "usage"?, "time_ms"}
+    MESSAGE_DONE = "message.done"            # {"message_id"?, "role", "finish_reason", "usage"?, "time_ms", "citations"?}
     TURN_DONE = "turn.done"                  # {"rounds", "tool_calls_count", "time_ms"}
     USAGE = "usage"                          # {"input_tokens", "output_tokens", "total_tokens", "cached_tokens"}
     ERROR = "error"                          # {"phase", "error", "cancelled"?}
     PONG = "pong"                            # {}
 
-    # agent_apps 新增（平台协议扩展；M4 起实际使用）
-    SUBAGENT_STARTED = "subagent.started"    # {"name", "task"}
-    SUBAGENT_DONE = "subagent.done"          # {"name", "time_ms", "tokens"?}
-    BUDGET_WARNING = "budget.warning"        # {"used_ratio", "remaining"}
-    BUDGET_EXCEEDED = "budget.exceeded"      # {"reason"}
+    # agent_apps 新增（平台协议扩展）
+    SESSION_STATE = "session.state"          # {"session_id", "turn_running", "turn_trigger"?, "subagents"}
+    TURN_STARTED = "turn.started"            # {"session_id", "trigger", "subagent_ids"?}
+    SUBAGENT_STARTED = "subagent.started"    # {"session_id"?, "id", "name", "task", "started_at"?}
+    SUBAGENT_PROGRESS = "subagent.progress"  # {"session_id"?, "id", "step"?, "phase"?}
+    SUBAGENT_DONE = "subagent.done"          # {"session_id"?, "id", "name", "status", "question", "steps", "answer", "citations", "stats", "error"?}
+    BUDGET_WARNING = "budget.warning"        # {"used_ratio", "remaining"}（尚未使用）
+    BUDGET_EXCEEDED = "budget.exceeded"      # {"reason"}（尚未使用）
 
 
 class ClientFrameType(str, enum.Enum):
     """C→S 帧（对齐 AKS ws 路由的入站帧）"""
 
-    START = "start"   # {message, model?, session_id?}
-    STOP = "stop"
+    START = "start"                          # {message, model?, session_id?, thinking_level?, attachments?}
+                                              # message 里可带技能 / MCP 引用：[$名字](skill://技能名)、
+                                              # [@名字](mcp://服务[/<工具>])（输入框「/」菜单选中项，见 docs/adr/0006）
+    STOP = "stop"                            # {session_id?} —— 只停当前主 turn，不停后台子智能体
+    SESSION_SUBSCRIBE = "session.subscribe"  # {session_id}
+    SUBAGENT_STOP = "subagent.stop"          # {session_id, id} —— 单独停一个后台子智能体
     PING = "ping"
 
 

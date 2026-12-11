@@ -102,6 +102,12 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info(f"👋 {app_name} 正在关闭...")
+    try:
+        from src.runtime.session_runtime import session_runtime_registry
+
+        await session_runtime_registry.shutdown_all()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"会话运行时关闭忽略: {e}")
     if cleanup_scheduler is not None:
         try:
             cleanup_scheduler.shutdown(wait=False)

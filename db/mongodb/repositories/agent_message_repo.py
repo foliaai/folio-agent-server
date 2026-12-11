@@ -11,6 +11,7 @@
     - ``insert_turn``     : 一轮两行（user + assistant）原子写入
     - ``list_by_session`` : 回放（按 create_time/_id 正序分页）
     - ``list_items``      : LLM 上下文装配（正序拉行展开 items）
+    - ``list_citations``  : 会话里已落库的引用（重建会话的引用编号用）
     - ``count_by_session``: 会话内活跃消息数
     - ``soft_delete_by_session``: 清空消息（软删，会话保留在 MySQL 侧）
 @Modify History:
@@ -24,7 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
-from db.mongodb.models.agent_message import AgentMessage, ToolCallEntry, UsageRecord
+from db.mongodb.models.agent_message import AgentMessage, SubagentRecordEntry, ToolCallEntry, UsageRecord
 from db.mongodb.repositories.base_repository import BaseRepository
 
 
@@ -48,7 +49,9 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
 
         清洗两类注入文本（LLM 上下文专用，不该给用户看，回放一致性）：
         - 存根块：message 后拼接的 ``\n\n[本次会话附件]...``（§4.3 首轮注入）；
-        - 图片占位：D12 净化替换出的 ``[图片附件 ...]`` text part。
+        - 图片占位：D12 净化替换出的 ``[图片附件 ...]`` text part；
+        - 消息里引用了、但本轮不可用的 MCP 服务 / 工具：尾部拼接的 ``[指定技能与工具]...``
+          隐藏注记（ADR-0006）。消息里的技能 / MCP 引用本身是用户发出的原文，保留。
         注意 items 原样保留（LLM 装配依赖存根），只清洗 content 展示字段。
         """
         content = user_item.get("content", "")
@@ -62,9 +65,15 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
             )
         else:
             text = str(content or "")
-        marker = text.find("[本次会话附件]")
-        if marker >= 0:
-            text = text[:marker]
+        for marker_text in (
+            "[本次会话附件]",
+            "[后台任务状态]",
+            "[后台任务结果]",
+            "[指定技能与工具]",
+        ):
+            marker = text.find(marker_text)
+            if marker >= 0:
+                text = text[:marker]
         return text.strip()
 
     async def insert_turn(
@@ -81,6 +90,7 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         usage: Optional[Dict[str, Any]] = None,
         finish_reason: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        citations: Optional[List[Dict[str, Any]]] = None,
     ) -> int:
         """
         落一轮对话（user + assistant 两行，同时间戳写入保持 _id 有序）。
@@ -112,6 +122,7 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
                     tool_calls=[ToolCallEntry(**tc) for tc in (tool_calls or [])],
                     usage=UsageRecord(**usage) if usage else None,
                     finish_reason=finish_reason,
+                    citations=citations or [],
                     items=assistant_items,
                     creator=user_id,
                     updater=user_id,
@@ -122,6 +133,88 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         except Exception as e:  # noqa: BLE001
             logger.error(f"落库 turn 失败: session={session_id}, err={e}", exc_info=True)
             raise
+
+    async def insert_assistant_message(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        assistant_items: List[Dict[str, Any]],
+        assistant_content: str,
+        thinking: Optional[str] = None,
+        thinking_ms: Optional[float] = None,
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
+        usage: Optional[Dict[str, Any]] = None,
+        finish_reason: Optional[str] = None,
+        citations: Optional[List[Dict[str, Any]]] = None,
+        trigger: str = "subagent",
+    ) -> int:
+        """
+        落单条 assistant 行（后台子任务完成后的自动唤醒轮）。
+
+        items 里保留系统通知 user item + 本轮 assistant items（list_items 重建
+        LLM 上下文时保持合法交替结构），但表里不写假 user 气泡行，回放干净。
+        """
+        try:
+            doc = AgentMessage(
+                _id=_message_id(),
+                session_id=session_id,
+                user_id=user_id,
+                role="assistant",
+                trigger=trigger,  # type: ignore[arg-type]
+                content=assistant_content,
+                thinking=thinking,
+                thinking_ms=thinking_ms,
+                tool_calls=[ToolCallEntry(**tc) for tc in (tool_calls or [])],
+                usage=UsageRecord(**usage) if usage else None,
+                finish_reason=finish_reason,
+                citations=citations or [],
+                items=assistant_items,
+                creator=user_id,
+                updater=user_id,
+            )
+            await doc.insert()
+            return 1
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"落库唤醒 assistant 行失败: session={session_id}, err={e}", exc_info=True)
+            raise
+
+    async def update_subagent_record(
+        self,
+        *,
+        session_id: str,
+        call_id: str,
+        record: Dict[str, Any],
+        time_ms: Optional[float] = None,
+        updater: str = "",
+    ) -> bool:
+        """
+        原子回写已落库消息里指定 tool_calls[i].subagent（后台子任务终态回填）。
+
+        使用 MongoDB 位置操作符 `$` 按 call_id 定位，并行完成的多个子智能体互不覆盖。
+        """
+        try:
+            validated = SubagentRecordEntry(**record).model_dump(exclude_none=True)
+            patch: Dict[str, Any] = {
+                "tool_calls.$.subagent": validated,
+                "update_time": datetime.now(),
+            }
+            if time_ms is not None:
+                patch["tool_calls.$.time_ms"] = time_ms
+            if updater:
+                patch["updater"] = updater
+            coll = self.model.get_pymongo_collection()
+            res = await coll.update_one(
+                {"session_id": session_id, "deleted": 0, "tool_calls.id": call_id},
+                {"$set": patch},
+            )
+            return bool(res.matched_count)
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                f"回写子 agent 记录失败: session={session_id}, call_id={call_id}, err={e}",
+                exc_info=True,
+            )
+            return False
 
     # ==================== 读取 ====================
 
@@ -158,6 +251,23 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         for r in rows:
             items.extend(r.items or [])
         return items
+
+    async def list_citations(self, session_id: str, *, limit: int = 200) -> List[List[Dict[str, Any]]]:
+        """
+        会话里已落库的引用，按时间正序，一批一个元素（进程重启后重建会话的引用编号用）。
+        取两处：各次子 agent 调用带回的全部引用（最全），以及各行正文引用到的引用。
+        """
+        rows = await self.list_by_session(session_id, limit=limit)
+        lists: List[List[Dict[str, Any]]] = []
+        for r in rows:
+            if r.role != "assistant":
+                continue
+            for tc in r.tool_calls or []:
+                if tc.subagent and tc.subagent.citations:
+                    lists.append([c for c in tc.subagent.citations if isinstance(c, dict)])
+            if r.citations:
+                lists.append([c for c in r.citations if isinstance(c, dict)])
+        return lists
 
     # ==================== 计数 / 删除 ====================
 

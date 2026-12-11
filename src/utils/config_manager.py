@@ -141,6 +141,10 @@ class ConfigManager:
         """获取沙箱配置（资源限制与进程池）"""
         return self.get_section("sandbox")
 
+    def get_subagent_config(self) -> Dict[str, Any]:
+        """获取子 agent 配置（会话额度、并发上限）"""
+        return self.get_section("subagent")
+
     def get_logging_config(self) -> Dict[str, Any]:
         """获取日志配置"""
         return self.get_section("logging")

@@ -19,6 +19,10 @@
     - 归属：内存与库两侧都校验 user_id，防跨用户续聊
 @Modify History:
     2026-10-04 会话落库（agent_session/agent_message，同构不共表）
+    2026-12-10 技能 / MCP 的选中项改成写进 message 的引用（docs/adr/0006），
+    start 帧不再带 forced_skill_names / forced_tool_names
+    2026-12-10 消息里的文件 / 分组引用（[@名字](file://…) / [@名字](folder://…)）并入
+    本轮的附件装配，协议不变
 
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
@@ -32,7 +36,7 @@ from loguru import logger
 import base64
 
 from api.dependencies.auth import get_current_user_id_ws
-from src.runtime.agent_loop import SessionState, TurnRecord, run_turn
+from src.runtime.session_runtime import SessionRuntime, session_runtime_registry
 from src.runtime.ws_protocol import (
     ClientFrameType,
     ServerFrameType,
@@ -40,13 +44,28 @@ from src.runtime.ws_protocol import (
     make_frame,
     parse_client_frame,
 )
-from src.tools.registry import ToolDeps
+from src.service.workspace.file_mentions import (
+    MAX_REF_FILES,
+    attachment_error_text,
+    merge_file_ids,
+    resolve_file_mentions,
+    strip_file_refs,
+)
+from src.skills.mentions import strip_mentions
 
 router = APIRouter()
 
-# 内存会话表（session_id -> SessionState）：LLM 上下文缓存；持久化在
-# agent_message 表，进程重启后按需从库重建（见 start 帧处理）
-_sessions: dict[str, SessionState] = {}
+# start 帧一次最多带多少个附件
+MAX_FRAME_ATTACHMENTS = 20
+
+
+def _has_question(message: str) -> bool:
+    """消息里除了引用，还有没有用户自己打的字。
+
+    引用（[$名字](skill://…) / [@名字](mcp://…) / [@名字](file://…) / [@名字](folder://…)）
+    只是标明这条消息用哪些技能与工具、点名哪些文件，单有引用不成问题——与空消息同样拒绝。
+    """
+    return bool(strip_file_refs(strip_mentions(message)).strip())
 
 
 def _dev_bypass_enabled() -> bool:
@@ -85,49 +104,6 @@ async def _dev_bypass_ws_user(ws: WebSocket) -> str | None:
         return None
 
 
-async def _persist_turn(record: TurnRecord) -> None:
-    """
-    双库落库（与 AKS 分工一致）：MongoDB 存消息两行，MySQL 推进会话行。
-    失败不阻断对话（与 AKS 持久化态度一致：日志告警，流式体验优先）。
-    """
-    try:
-        from db.mongodb.repositories import agent_message_repo
-        from db.mysql.repositories import agent_session_repo
-
-        added = await agent_message_repo.insert_turn(
-            session_id=record.session_id,
-            user_id=record.user_id,
-            user_item=record.user_item,
-            assistant_items=record.assistant_items,
-            attachments=record.attachments or None,
-            assistant_content=record.assistant_content,
-            thinking=record.thinking,
-            thinking_ms=record.thinking_ms,
-            tool_calls=record.tool_calls or None,
-            usage=record.usage,
-            finish_reason=record.finish_reason,
-        )
-        await asyncio.to_thread(
-            agent_session_repo.touch_turn,
-            session_id=record.session_id,
-            user_id=record.user_id,
-            first_message=_user_text(record.user_item),
-            added_count=added,
-            model=record.model,
-            thinking_level=record.thinking_level,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"turn 持久化失败: session={record.session_id}, err={e}")
-
-
-def _user_text(user_item: dict) -> str:
-    """user item content → 展示用纯文本（委托 repo 清洗版：剥存根块/图片占位，
-    避免会话标题混入注入文本；items 原样保留给 LLM 装配）"""
-    from db.mongodb.repositories.agent_message_repo import AgentMessageRepository
-
-    return AgentMessageRepository._user_text(user_item)
-
-
 def _model_supports_vision(model: str) -> bool:
     """registry 能力标记查主模型是否支持视觉（路线 A 判定，设计 §5）"""
     try:
@@ -145,10 +121,20 @@ def _model_supports_vision(model: str) -> bool:
 
 
 async def _prepare_attachments(
-    file_ids: list[str], user_id: str, session_id: str, model: str
+    file_ids: list[str],
+    user_id: str,
+    session_id: str,
+    model: str,
+    *,
+    mentioned: set[str] | None = None,
+    note: str = "",
 ) -> tuple[bool, str | tuple[list, str, list]]:
     """
-    start 帧附件就绪检查 + 装配（设计 §6.2/§6.3，D1/D2/D12/D18）。
+    start 帧附件（含消息里引用到的文件）就绪检查 + 装配（设计 §6.2/§6.3，D1/D2/D12/D18）。
+
+    mentioned：其中由消息里的引用带来的文件 ID——同样校验、注入存根，但元数据上打
+    mentioned 标记，落库时不记进消息行的 attachments（气泡里显示的是行内引用）。
+    note：追加到存根块末尾的一行说明（分组里有文件没能带入时）。
 
     Returns:
         (False, 错误文本) 或 (True, (attachments_meta, stubs_block, image_parts))
@@ -203,9 +189,10 @@ async def _prepare_attachments(
             except Exception:  # noqa: BLE001 —— 摘要/目录失败不影响注入
                 md_head = None
         stubs.append(build_file_stub(dict(info, route=route), md_head=md_head, toc=toc))
-        metas.append(
-            {k: info[k] for k in ("file_id", "kind", "name", "size", "mime") if k in info}
-        )
+        meta = {k: info[k] for k in ("file_id", "kind", "name", "size", "mime") if k in info}
+        if mentioned and info["file_id"] in mentioned:
+            meta["mentioned"] = True
+        metas.append(meta)
         if vision and info["kind"] == "image":
             try:
                 data = await read_workspace_object(info, "raw")
@@ -221,6 +208,8 @@ async def _prepare_attachments(
             except Exception as e:  # noqa: BLE001 —— 单图读取失败不阻断整轮，退工具路径
                 logger.warning(f"图片读取失败（改走 understand_image）: {info['file_id']}, {e}")
 
+    if note:
+        stubs.append(note)
     return True, (metas, build_attachments_block(stubs), image_parts)
 
 
@@ -238,80 +227,87 @@ async def chat_ws(ws: WebSocket):
             await ws.close(code=4401, reason="unauthorized")
             return
     await ws.accept()
+    auth_token = ws.query_params.get("token", "")
     logger.info(f"ws chat connected: user={user_id}")
 
-    current_task: asyncio.Task | None = None
+    subscribed_runtime: SessionRuntime | None = None
 
     async def send(frame: dict) -> None:
+        await ws.send_json(frame)
+
+    async def send_safe(frame: dict) -> None:
         try:
             await ws.send_json(frame)
         except Exception:  # noqa: BLE001 —— 断连时静默，由主循环感知
             pass
 
-    async def _run_turn_guarded(
-        session: SessionState,
-        message: str,
-        model: str,
-        thinking_level: str,
-        deps: ToolDeps,
-        attachments: list | None = None,
-        stubs_block: str = "",
-        image_parts: list | None = None,
-    ):
-        try:
-            await send(make_frame(ServerFrameType.SESSION_READY, session_id=session.session_id))
-            record = await run_turn(
-                send,
-                session,
-                message,
-                deps,
-                model=model or None,
-                thinking_level=thinking_level or None,
-                attachments=attachments,
-                stubs_block=stubs_block,
-                image_parts=image_parts,
-            )
-            # 落库独立 task：turn.done 已发、客户端可能立即发下一轮 start，
-            # 不能让持久化阻塞本 task 的完成判定（落库失败自记日志）
-            asyncio.create_task(_persist_turn(record))
-        except asyncio.CancelledError:
-            # 中断不落库：items 可能不完整（persisted_count 未推进，下轮重切）
-            await send(make_error_frame("chat_stream", "turn cancelled", {"cancelled": True}))
-            raise
-        except Exception as e:  # noqa: BLE001
-            logger.exception(f"turn crashed: {e}")
-            await send(make_error_frame("chat_stream", f"unhandled: {e}"))
+    def bind_runtime(rt: SessionRuntime) -> None:
+        nonlocal subscribed_runtime
+        if subscribed_runtime is not None and subscribed_runtime is not rt:
+            subscribed_runtime.unsubscribe(send)
+        subscribed_runtime = rt
+        rt.subscribe(send, auth_token=auth_token)
 
     try:
         while True:
             raw = await ws.receive_text()
             frame = parse_client_frame(raw)
             if frame is None:
-                await send(make_error_frame("protocol", "malformed frame"))
+                await send_safe(make_error_frame("protocol", "malformed frame"))
                 continue
 
             ftype, data = frame["type"], frame["data"]
 
             if ftype == ClientFrameType.PING:
-                await send(make_frame(ServerFrameType.PONG))
+                await send_safe(make_frame(ServerFrameType.PONG))
+                continue
+
+            if ftype == ClientFrameType.SESSION_SUBSCRIBE:
+                sid = str(data.get("session_id") or "").strip()
+                if not sid:
+                    await send_safe(make_error_frame("session.subscribe", "missing session_id"))
+                    continue
+                rt, err = await session_runtime_registry.get_or_load(
+                    sid, user_id, auth_token=auth_token
+                )
+                if err or rt is None:
+                    await send_safe(make_error_frame("session.subscribe", err or "session unavailable"))
+                    continue
+                bind_runtime(rt)
+                await send_safe(make_frame(ServerFrameType.SESSION_STATE, **rt.state_payload()))
                 continue
 
             if ftype == ClientFrameType.STOP:
-                if current_task and not current_task.done():
-                    current_task.cancel()
-                    current_task = None
-                else:
-                    await send(make_error_frame("stop", "no active turn to stop"))
+                sid = str(data.get("session_id") or "").strip()
+                target = session_runtime_registry.get(sid) if sid else subscribed_runtime
+                if target is not None and target.user_id and target.user_id != user_id:
+                    await send_safe(make_error_frame("stop", "session owned by another user"))
+                    continue
+                if target is None or not target.stop_main_turn():
+                    await send_safe(make_error_frame("stop", "no active turn to stop"))
+                continue
+
+            if ftype == ClientFrameType.SUBAGENT_STOP:
+                sid = str(data.get("session_id") or "").strip()
+                call_id = str(data.get("id") or "").strip()
+                target = session_runtime_registry.get(sid) if sid else subscribed_runtime
+                if not call_id:
+                    await send_safe(make_error_frame("subagent.stop", "missing subagent id"))
+                    continue
+                if target is not None and target.user_id and target.user_id != user_id:
+                    await send_safe(make_error_frame("subagent.stop", "session owned by another user"))
+                    continue
+                if target is None or not target.stop_subagent(call_id):
+                    await send_safe(make_error_frame("subagent.stop", "no running subagent to stop"))
                 continue
 
             # START
-            if current_task and not current_task.done():
-                await send(make_error_frame("start", "a turn is already running; send stop first"))
-                continue
-
+            # 技能 / MCP 的选中项以引用的形式写在 message 里（[$名字](skill://…) / [@名字](mcp://…)），
+            # 由 run_turn 解析；文件 / 分组引用（[@名字](file://…) / [@名字](folder://…)）在下面
+            # 并入附件装配；只有引用、没有问题文字的消息与空消息同样拒绝
             message = (data.get("message") or "").strip()
-            if not message:
-                await send(make_error_frame("start", "empty message"))
+            if not _has_question(message):
+                await send_safe(make_error_frame("start", "empty message"))
                 continue
 
             # 模型白名单：清单外模型直接拒（不透传——DIY/前端的模型边界在服务端强制）
@@ -321,45 +317,28 @@ async def chat_ws(ws: WebSocket):
 
                 normalized = normalize_model_id(model)
                 if normalized is None or not is_model_allowed(normalized):
-                    await send(make_error_frame("start", f"model not available: {model}"))
+                    await send_safe(make_error_frame("start", f"model not available: {model}"))
                     continue
 
             session_id = data.get("session_id") or uuid.uuid4().hex[:16]
-            session = _sessions.get(session_id)
-            if session is not None and session.user_id and session.user_id != user_id:
-                await send(make_error_frame("start", "session owned by another user"))
+            rt, err = await session_runtime_registry.get_or_load(
+                session_id, user_id, auth_token=auth_token
+            )
+            if err or rt is None:
+                await send_safe(make_error_frame("start", err or "session unavailable"))
                 continue
-            if session is None:
-                # 进程重启 / 首次接入：从库重建 LLM 上下文（persisted_count 对齐，
-                # 下轮只落新增段）。库无此会话 = 全新会话，首条消息落库时 upsert。
-                try:
-                    from db.mongodb.repositories import agent_message_repo
-                    from db.mysql.repositories import agent_session_repo
+            bind_runtime(rt)
 
-                    info = await asyncio.to_thread(agent_session_repo.get_session, session_id)
-                    if info is not None and info["user_id"] != user_id:
-                        await send(make_error_frame("start", "session owned by another user"))
-                        continue
-                    items = await agent_message_repo.list_items(session_id)
-                except Exception:  # noqa: BLE001 —— 库不可达时按新会话继续（不阻断）
-                    items = []
-                session = SessionState(
-                    session_id=session_id,
-                    user_id=user_id,
-                    history=items,
-                    persisted_count=len(items),
-                )
-                _sessions[session_id] = session
-            # ===== 附件（§6.2 start 帧扩展）=====
+            # ===== 附件（§6.2 start 帧扩展）与消息里的文件引用 =====
             raw_attachments = data.get("attachments") or []
-            attachments_meta: list = []
-            stubs_block = ""
-            image_parts: list = []
+            fids: list[str] = []
             if raw_attachments:
-                if not isinstance(raw_attachments, list) or len(raw_attachments) > 20:
-                    await send(make_error_frame("start", "invalid attachments"))
+                if (
+                    not isinstance(raw_attachments, list)
+                    or len(raw_attachments) > MAX_FRAME_ATTACHMENTS
+                ):
+                    await send_safe(make_error_frame("start", "invalid attachments"))
                     continue
-                fids: list[str] = []
                 for a in raw_attachments:
                     if not isinstance(a, dict):
                         continue
@@ -367,35 +346,59 @@ async def chat_ws(ws: WebSocket):
                     if fid and fid not in fids:
                         fids.append(fid)
                 if not fids:
-                    await send(make_error_frame("start", "invalid attachments"))
+                    await send_safe(make_error_frame("start", "invalid attachments"))
                     continue
-                ok, prepared = await _prepare_attachments(fids, user_id, session_id, model)
+            # 消息里 @ 的文件 / 分组：与帧里的附件并成一份清单，走同一套校验与装配（协议不变）
+            try:
+                mentioned = await resolve_file_mentions(message, session_id)
+            except Exception as e:  # noqa: BLE001 —— 读不到工作区清单：回错误帧，不掐断连接
+                logger.warning(f"解析消息里的文件引用失败: {e}")
+                await send_safe(make_error_frame("start", "工作区读取失败，请稍后重试"))
+                continue
+            fids = merge_file_ids(fids, mentioned.file_ids)
+            if fids is None:
+                await send_safe(
+                    make_error_frame(
+                        "start", f"引用的文件超过 {MAX_REF_FILES} 个，请减少后再发送"
+                    )
+                )
+                continue
+            attachments_meta: list = []
+            stubs_block = ""
+            image_parts: list = []
+            if fids:
+                ok, prepared = await _prepare_attachments(
+                    fids,
+                    user_id,
+                    session_id,
+                    model,
+                    mentioned=set(mentioned.file_ids),
+                    note=mentioned.note,
+                )
                 if not ok:
-                    await send(make_error_frame("start", str(prepared)))
+                    await send_safe(
+                        make_error_frame(
+                            "start", attachment_error_text(str(prepared), mentioned.labels)
+                        )
+                    )
                     continue
                 attachments_meta, stubs_block, image_parts = prepared
 
-            deps = ToolDeps(
-                user_id=user_id,
-                auth_token=ws.query_params.get("token", ""),
-                agent_id="homepage",
-                session_id=session_id,
+            started = await rt.start_user_turn(
+                message=message,
+                model=model,
+                thinking_level=(data.get("thinking_level") or "").strip(),
+                auth_token=auth_token,
+                attachments=attachments_meta,
+                stubs_block=stubs_block,
+                image_parts=image_parts,
             )
-            current_task = asyncio.create_task(
-                _run_turn_guarded(
-                    session,
-                    message,
-                    model,
-                    (data.get("thinking_level") or "").strip(),
-                    deps,
-                    attachments=attachments_meta,
-                    stubs_block=stubs_block,
-                    image_parts=image_parts,
-                )
-            )
+            if not started:
+                await send_safe(make_error_frame("start", "a turn is already running; send stop first"))
 
     except WebSocketDisconnect:
         logger.info(f"ws chat disconnected: user={user_id}")
     finally:
-        if current_task and not current_task.done():
-            current_task.cancel()
+        # 断连只取消当前 WS 订阅，不杀会话里的后台子智能体或活跃主 turn
+        if subscribed_runtime is not None:
+            subscribed_runtime.unsubscribe(send)

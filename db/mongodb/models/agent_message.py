@@ -16,9 +16,12 @@
     元信息，本集合存消息正文——与 AKS 的 MySQL+Mongo 双库分工一致）。
 
     与 MySQL 版 agent_message（已下线）的差异：items 列保留（SDK 原生
-    input items 数组，LLM 上下文零转换装配），无 tool_call_id/citations 等
-    AKS 专属字段。
+    input items 数组，LLM 上下文零转换装配），无 tool_call_id 等 AKS 专属字段。
+    子 agent 相关（docs/子agent设计与实施方案.md）：``tool_calls[i].subagent``
+    存一次子 agent 调用的过程记录；assistant 行的 ``citations`` 存最终正文
+    引用到的资料。
 @Modify History:
+    2026-12-07 子 agent：ToolCallEntry.subagent、AgentMessage.citations
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
@@ -33,6 +36,41 @@ from db.mongodb.models.base_model import BaseDocument
 from pydantic import BaseModel as PydanticBaseModel
 
 
+class SubagentStepEntry(PydanticBaseModel):
+    """子 agent 的一步：一次工具调用，或一句旁白（与 subagent.progress 帧里的 step 同形）"""
+
+    id: Optional[str] = Field(None, description="工具调用的 id（旁白没有）")
+    kind: Literal["tool", "note"] = Field("tool", description="tool=一次工具调用；note=一句旁白")
+    name: Optional[str] = Field(None, description="工具名（原样存，界面上的中文由前端翻译）")
+    status: Literal["running", "done"] = Field("done", description="完成情况")
+    stage: Optional[str] = Field(None, description="阶段名（检索进度）")
+    time_ms: Optional[float] = Field(None, description="耗时（毫秒）")
+    args: Optional[Dict[str, Any]] = Field(None, description="参数")
+    result_brief: Optional[str] = Field(None, description="结果摘要")
+    items_added: Optional[int] = Field(None, description="带回的段数")
+    text: Optional[str] = Field(None, description="旁白正文")
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class SubagentRecordEntry(PydanticBaseModel):
+    """一次子 agent 调用的记录（与 subagent.done 帧同形，不含 id——id 就是所属工具调用的 id）"""
+
+    name: str = Field(..., description="子 agent 的工具名")
+    question: str = Field("", description="交给它的任务")
+    status: Literal["running", "done", "failed", "cancelled", "rejected"] = Field("done", description="执行状态")
+    steps: List[SubagentStepEntry] = Field(default_factory=list, description="过程")
+    answer: str = Field("", description="它的结论（引用标记已按会话重排）")
+    citations: List[Dict[str, Any]] = Field(
+        default_factory=list, description="它带回的引用对象（知识系统产出，alias 已按会话重排）"
+    )
+    stats: Dict[str, Any] = Field(default_factory=dict, description="轮数 / 工具次数 / 耗时 / token")
+    started_at: Optional[int] = Field(None, description="后台启动时间戳（毫秒，刷新恢复计时用）")
+    error: Optional[str] = Field(None, description="失败原因（仅 status=failed 时给界面展示）")
+
+    model_config = ConfigDict(extra="ignore")
+
+
 class ToolCallEntry(PydanticBaseModel):
     """单次工具调用记录（UI 回放用；LLM 侧全文在 items 的 function_call_output）"""
 
@@ -41,6 +79,7 @@ class ToolCallEntry(PydanticBaseModel):
     arguments: Dict[str, Any] = Field(default_factory=dict, description="参数（已解析）")
     result_brief: Optional[str] = Field(None, description="结果摘要（前几百字）")
     time_ms: Optional[float] = Field(None, description="耗时（毫秒）")
+    subagent: Optional[SubagentRecordEntry] = Field(None, description="子 agent 调用的过程记录（普通工具没有）")
 
     model_config = ConfigDict(extra="ignore")
 
@@ -90,11 +129,18 @@ class AgentMessage(BaseDocument):
     content: str = Field(default="", description="消息正文")
 
     # ========== assistant 专属 ==========
+    trigger: Optional[Literal["user", "subagent"]] = Field(
+        None, description="触发来源（subagent=后台子任务完成后自动唤醒）"
+    )
     thinking: Optional[str] = Field(None, description="思考链全文")
     thinking_ms: Optional[float] = Field(None, description="思考墙钟耗时（毫秒）")
     tool_calls: List[ToolCallEntry] = Field(default_factory=list, description="工具调用记录")
     usage: Optional[UsageRecord] = Field(None, description="本轮 token 用量")
     finish_reason: Optional[str] = Field(None, description="结束原因（stop/length/error 等）")
+    citations: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="最终正文引用到的资料（assistant 行；引用对象由知识系统产出，alias 已按会话重排）",
+    )
 
     # ========== 附件（user 行专属；D16 存 file_id+存根快照，回放零查库） ==========
     attachments: List[Dict[str, Any]] = Field(

@@ -7,11 +7,21 @@
 @Date    : 2026/10/03
 @Function:
     首页 agent loop（架构方案 §1.1）：OpenAI Agents SDK 单强模型 agent，
-    通用工具面（web_search / kb_retrieval / code_execute），
+    通用工具面（web_search / code_execute + 附件工作空间工具）+ 子 agent
+    （ask_knowledge_agent / ask_research_agent，见 src/subagent）+ 外部工具
+    （MCP 网关，每轮动态装配，见 src/tools/external.py），
     流式事件桥接为平台 WS 帧（ws_protocol）。
     事件桥接对 SDK 0.x 的事件形状做了防御处理（raw chunk 取法、
     非标准 reasoning_content 字段），SDK 升级时只需改本文件。
 @Modify History:
+    2026-11-26 接入外部工具（MCP 网关）：每轮拉清单、与内置工具并列挂到 Agent
+    2026-12-07 接入子 agent（docs/子agent设计与实施方案.md）：subagent.* 帧、
+    引用编号登记、message.done 攥到下一条消息或工具调用到来时再发；
+    工具耗时改按真正执行的时长计（SDK 钩子），并行的快工具不再被慢工具拖长
+    2026-12-09 接入技能层与「/」显式指定（docs/adr/0006）
+    2026-12-10 选中项改成写进消息的引用（docs/adr/0006，写法照 ZCode）：run_turn 自己解析
+    message 里的技能 / MCP 引用，技能正文改由模型调 skill_view 加载；只对不上的 MCP
+    引用还拼隐藏注记（进当轮用户消息尾部）
 
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
@@ -19,14 +29,28 @@
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from agents import Agent, ModelSettings, RawResponsesStreamEvent, RunItemStreamEvent, Runner
+from agents import Agent, ModelSettings, RawResponsesStreamEvent, RunHooks, RunItemStreamEvent, Runner
 from loguru import logger
 from openai.types.shared import Reasoning
 
+from src.runtime.citations import CitationRegistry
 from src.runtime.model_client import DEFAULT_MODEL, get_chat_model
 from src.runtime.ws_protocol import ServerFrameType, make_frame
+from src.subagent import (
+    BackgroundSubagentManager,
+    SubagentBridge,
+    TurnPersistBarrier,
+    build_subagent_tools,
+    get_limits,
+    is_subagent_tool,
+    message_text,
+    task_text,
+)
+from src.subagent.runner import TurnContext
+from src.skills.mentions import build_unavailable_note, extract_mentions, split_mcp_mentions
+from src.tools.external import EXTERNAL_TOOLS_PROMPT, load_external_tools
 from src.tools.registry import ToolDeps, build_homepage_tools
 
 SendFn = Callable[[dict], Awaitable[None]]
@@ -71,11 +95,18 @@ def build_model_settings(model: Optional[str], thinking_level: Optional[str]) ->
         kwargs["extra_body"] = extra
     return ModelSettings(**kwargs) if kwargs else None
 
-SYSTEM_PROMPT = """你是 folio 智能体平台的首页助手，一个通用对话智能体。
+SYSTEM_PROMPT = f"""你是 folio 智能体平台的首页助手，一个通用对话智能体。
 
 工作准则：
-- 事实性问题优先用工具获取依据：用户资料相关问题用 kb_retrieval 检索知识库；
-  需要外部/最新信息时用 web_search；确定性计算、数据处理、格式转换用 code_execute。
+- 事实性问题优先用工具获取依据：问题涉及用户的资料（文档、制度、论文等已有资料）
+  时交给 ask_knowledge_agent 去知识库查；需要外部/最新信息时用 web_search，
+  要多次搜索、交叉查证的问题交给 ask_research_agent；确定性计算、数据处理、
+  格式转换用 code_execute。
+- ask_knowledge_agent 与 ask_research_agent 会在后台异步执行并立刻返回 task_id，
+  不会阻塞当前对话：调用后不要猜测或编造尚未返回的结果，先处理本轮能立刻完成的部分并
+  简要告知用户已在后台查询即可；等收到「[系统通知：以下后台任务已结束…]」后再基于真实
+  结果汇报。若结果返回前用户追问进展，如实告知仍在后台处理中，不要重复发起同一任务。
+- 子 agent 的回答里带 [cN] 引用标记时，采用其中某条内容就在对应位置原样保留这些标记。
 - 工具未给出有用结果时如实说明，不编造。
 - 涉及计算的任务交给 code_execute 执行 Python，不要心算。
 - 回答使用与用户提问相同的语言；结构清晰、直接了当。
@@ -86,7 +117,19 @@ SYSTEM_PROMPT = """你是 folio 智能体平台的首页助手，一个通用对
 - read_workspace_file：读取文件内容（全文 / 按标题 section / 按行 start_line-end_line）；
 - understand_image：理解图片内容（主模型不支持视觉或需细看时）。
 数据类附件（CSV/JSON/xlsx 等）已在沙箱文件系统预载，code_execute 可直接 open()/os.listdir() 分析。
-回答附件内容问题前必须先读文件，不要凭存根猜测。"""
+回答附件内容问题前必须先读文件，不要凭存根猜测。
+
+消息里的引用：用户消息里可能出现 [$名字](skill://技能名)、[@名字](mcp://服务)、
+[@名字](mcp://服务/工具)、[@名字](file://文件ID) 或 [@名字](folder://分组)，是用户在输入框里
+选中的技能、MCP 服务、MCP 工具、工作区文件或工作区分组。
+- 技能引用：先调用 skill_view 加载该技能的正文，把它的要求作为这条消息的最高优先级要求执行；
+  加载失败时如实告知用户，不要假装已按该技能执行。
+- MCP 引用：本轮的外部工具已只开放被引用的服务 / 工具。想清楚用户的问题需要其中哪一两个工具，
+  取数就用它们（参数从用户的话里取，不足就向用户确认），不必每个都用，拿到结果就作答；
+  不要换用其他方式，也不要凭空猜测结果（首页一轮最多 {MAX_TURNS} 步，用完会被系统中断、本轮作废）。
+- 文件 / 分组引用：用户点名要用的文件，本轮已带它们的存根（按名字对应「本次会话附件」里的条目，
+  用条目里的 file_id 调 read_workspace_file 读取）；分组引用已展开成组内全部文件。
+- 引用只针对出现它的那一条消息；后面的消息没有再次引用时，按那条消息本身的要求处理。"""
 
 
 @dataclass
@@ -97,12 +140,16 @@ class SessionState:
     history 是 SDK input list（本轮 to_input_list 的全量累积）；persisted_count
     记录已写入 agent_message 的 items 前缀数，turn 结束后只落新增段。
     进程重启后由 repo.load_items 重建（WS 路由按需触发）。
+    子 agent 的会话级状态：citations 是引用编号登记（各次调用带回的引用在会话内
+    不撞号），spawn_count 是本会话已调用子 agent 的次数（额度用）。
     """
 
     session_id: str
     user_id: str = ""
     history: List[Dict[str, Any]] = field(default_factory=list)
     persisted_count: int = 0
+    citations: CitationRegistry = field(default_factory=CitationRegistry)
+    spawn_count: int = 0
 
 
 def _extract_assistant_text(items: List[Dict[str, Any]]) -> str:
@@ -144,8 +191,16 @@ class TurnRecord:
     model: Optional[str] = None
     thinking_level: Optional[str] = None
     # 附件元数据（D16）：[{file_id, kind, name, size, mime}]——存 user 消息行，
-    # 前端回放渲染附件 chip / 图片用，重放零查库
+    # 前端回放渲染附件 chip / 图片用，重放零查库。
+    # 消息里的文件引用带来的附件带 mentioned 标记：只用于本轮，落库前剔除（见 run_turn）
     attachments: List[Dict[str, Any]] = field(default_factory=list)
+    # 最终正文引用到的资料（引用对象由知识系统产出，alias 已按会话重排）——
+    # 存 assistant 消息行，回放时渲染引用 chip
+    citations: List[Dict[str, Any]] = field(default_factory=list)
+    # 触发来源：user（用户发言） / subagent（后台子任务完成自动唤醒）
+    trigger: str = "user"
+    # 本轮派发到后台的子 agent call_id 列表（便于落库屏障对齐）
+    dispatched_subagent_ids: List[str] = field(default_factory=list)
 
 
 class _StreamBridge:
@@ -153,9 +208,13 @@ class _StreamBridge:
     SDK 流事件 → 平台帧桥 + 落库侧采样。
 
     本版 openai-agents 会把 ChatCompletions 流转译成 Responses 风格事件
-    （ResponseOutputTextDeltaEvent / ResponseReasoningSummaryTextDeltaEvent /
-    ResponseFunctionCallArgumentsDeltaEvent，delta 字段是裸 str）。
-    按类名字符串分发——SDK 0.x 事件形状会漂，收敛在这一个类里处理。
+    （ResponseTextDeltaEvent / ResponseReasoningSummaryTextDeltaEvent /
+    ResponseReasoningTextDeltaEvent / ResponseFunctionCallArgumentsDeltaEvent，
+    delta 字段是裸 str）。按类名字符串分发——SDK 0.x 事件形状会漂，收敛在这一个类里处理。
+
+    思考增量有两种事件，都要转：reasoning_content 字段走 Summary；第三方平台的
+    reasoning 字段走 ResponseReasoningTextDeltaEvent（默认模型 deepseek 就是这种——
+    只认前一种时实时没有思考帧，落库 items 里却有，刷新后才看得到）。
 
     落库采样（WS 帧发完顺手记，不额外扫流）：
     - thinking 全文累积（reasoning delta）；
@@ -194,7 +253,7 @@ class _StreamBridge:
             if data.delta:
                 self._mark_thinking_end()
                 await self._send(make_frame(ServerFrameType.CONTENT_DELTA, text=data.delta))
-        elif cls == "ResponseReasoningSummaryTextDeltaEvent":
+        elif cls in ("ResponseReasoningSummaryTextDeltaEvent", "ResponseReasoningTextDeltaEvent"):
             if data.delta:
                 self._mark_thinking_start()
                 self.thinking_text.append(data.delta)
@@ -210,6 +269,36 @@ class _StreamBridge:
                     )
                 )
         # 其余事件（created/added/done 等）为结构边界，无增量载荷，不转发
+
+
+class _ToolTimings(RunHooks[ToolDeps]):
+    """
+    按工具真正执行的前后计时（SDK 钩子），结果帧与落库记录里的 time_ms 取这里的值。
+
+    SDK 在同一批并行工具全部跑完后才一起报 tool_output：按"调用事件 → 结果事件"
+    算耗时，快工具会被拖成慢工具的时长（与子 agent 并行时尤其明显），轮次摘要里
+    再把它们相加就更离谱。on_tool_start / on_tool_end 包在工具真正执行的前后，
+    上下文里带着 tool_call_id。
+    """
+
+    def __init__(self):
+        self._t0: Dict[str, float] = {}
+        self.ms: Dict[str, int] = {}
+
+    @staticmethod
+    def _call_id(context: Any) -> str:
+        return str(getattr(context, "tool_call_id", "") or "")
+
+    async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+        call_id = self._call_id(context)
+        if call_id:
+            self._t0[call_id] = time.monotonic()
+
+    async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
+        call_id = self._call_id(context)
+        t0 = self._t0.pop(call_id, None)
+        if t0 is not None:
+            self.ms[call_id] = int((time.monotonic() - t0) * 1000)
 
 
 def _build_user_content(
@@ -277,27 +366,83 @@ async def run_turn(
     attachments: Optional[List[Dict[str, Any]]] = None,
     stubs_block: str = "",
     image_parts: Optional[List[Dict[str, Any]]] = None,
+    bg_manager: Optional[BackgroundSubagentManager] = None,
+    persist_barrier: Optional[TurnPersistBarrier] = None,
+    trigger: str = "user",
+    seed_citations: Optional[List[Dict[str, Any]]] = None,
+    status_note: str = "",
 ) -> TurnRecord:
     """
     执行一轮对话（start 帧 → …流式帧… → turn.done）。
-    异常向上抛出前已发 error 帧（ws 路由层负责）。
-    正常结束返回 TurnRecord（WS 路由层异步落库）；中断/异常不返回。
+    异常向上抛出前已发 error 帧（ws 路由层 / SessionRuntime 负责）。
+    正常结束返回 TurnRecord（路由层异步落库）；中断/异常不返回。
+
+    用户消息里的引用（[$名字](skill://…) / [@名字](mcp://…)，见 src/skills/mentions.py）：
+    技能正文不在这里取，由模型自己调 skill_view 加载；引用了 MCP 时本轮的外部工具只开放
+    被引用的服务 / 工具，对不上的拼成隐藏注记放在用户消息尾部。没有引用时提示词、工具表、
+    用户消息与以往完全一致。
+
+    文件 / 分组引用（[@名字](file://…) / [@名字](folder://…)，见 src/service/workspace/
+    file_mentions.py）在 start 帧处理里已并入 attachments 与 stubs_block：其中带 mentioned
+    标记的条目只用于本轮（图片占位回填要认得它们），不记进落库的 attachments——
+    气泡里显示的是消息正文里的行内引用。
     """
     started = time.monotonic()
+
+    # 子 agent：工具闭包里带着本轮的上下文（发帧、桥、会话、后台管理器），所以每轮新建。
+    # 引用编号是会话级的，这里重置"本轮带回的引用"（唤醒轮可预置本批后台任务带回的引用）。
+    session.citations.begin_turn(seed=seed_citations)
+    spawn_bridge = SubagentBridge(send)
+    spawn_tools = build_subagent_tools(
+        TurnContext(
+            send=send,
+            bridge=spawn_bridge,
+            deps=deps,
+            session=session,
+            limits=get_limits(),
+            model=model,
+            bg_manager=bg_manager,
+            persist_barrier=persist_barrier,
+        )
+    )
+
+    # 外部工具（MCP 网关，经 skill-server）：每轮拉一次清单。网关不可达时客户端沿用上次
+    # 成功的清单；任何失败都返回空列表，不影响首页对话。内置工具名（含子 agent）作为
+    # 保留名，重名时内置优先。
+    homepage_tools = build_homepage_tools()
+    external_tools = await load_external_tools(
+        reserved_names=[getattr(t, "name", "") for t in homepage_tools + spawn_tools]
+    )
+    # 消息里引用了 MCP 服务 / 工具：本轮只开放被引用的（内置工具与子 agent 不受影响）；
+    # 对不上可用工具的拼成隐藏注记，让模型如实告知用户，而不是换别的方式猜。
+    # 只解析用户自己的消息：唤醒轮的提示词里装的是后台任务的回答，不算用户引用
+    unavailable_note = ""
+    mentions = extract_mentions(message) if trigger == "user" else []
+    if any(m.kind != "skill" for m in mentions):
+        kept, missing = split_mcp_mentions(mentions, [getattr(t, "name", "") for t in external_tools])
+        wanted = set(kept)
+        external_tools = [t for t in external_tools if getattr(t, "name", "") in wanted]
+        unavailable_note = build_unavailable_note(missing)
+        logger.info(f"本轮消息引用的 MCP：外部工具 {len(kept)} 个，不可用 {len(missing)} 个")
+    if external_tools:
+        logger.info(f"本轮外部工具 {len(external_tools)} 个: {[getattr(t, 'name', '?') for t in external_tools]}")
+
     # SDK 新版拒绝 model_settings=None；无思考适配时给空 ModelSettings（=模型默认行为）
     agent = Agent(
         name="folio-homepage",
-        instructions=SYSTEM_PROMPT,
+        instructions=SYSTEM_PROMPT + (EXTERNAL_TOOLS_PROMPT if external_tools else ""),
         model=get_chat_model(model),
-        tools=build_homepage_tools(),
+        tools=homepage_tools + spawn_tools + external_tools,
         model_settings=build_model_settings(model, thinking_level) or ModelSettings(),
     )
 
-    if attachments or stubs_block or image_parts:
-        # 附件轮：统一用 item list 形态（content 可能为 parts 列表）
+    # 顺序：附件存根 → 后台任务注记 → 对不上的 MCP 引用（放最后，离回答最近）
+    extra_block = "\n\n".join(b for b in (stubs_block, status_note, unavailable_note) if b)
+    if attachments or extra_block or image_parts:
+        # 附件轮 / 后台状态注记 / 对不上的 MCP 引用：统一用 item list 形态（content 可能为 parts 列表）
         user_item_dict = {
             "role": "user",
-            "content": _build_user_content(message, stubs_block, image_parts),
+            "content": _build_user_content(message, extra_block, image_parts),
         }
         input_items: Any = session.history + [user_item_dict]
     else:
@@ -309,13 +454,45 @@ async def run_turn(
     tool_meta: Dict[str, Dict[str, Any]] = {}
     # 落库用工具记录（UI 回放）：completed 事件时从 meta+output 合成
     tool_records: List[Dict[str, Any]] = []
+    dispatched_subagent_ids: List[str] = []
+    # 已到齐、还没发 message.done 的那条助手消息。消息到齐时看不出是不是本轮的最后
+    # 一条（后面可能还有工具调用），先攥着：下一条消息或工具调用到来时才发。
+    # 最后一条在流结束后发，正文没带引用标记时把本轮带回的引用都给它（前端平铺）。
+    held_message: Optional[Dict[str, Any]] = None
+    final_citations: List[Dict[str, Any]] = []
 
-    result = Runner.run_streamed(agent, input_items, context=deps, max_turns=MAX_TURNS)
+    def _turn_fallback() -> List[Dict[str, Any]]:
+        """最后一条消息一个标记都没带时的兜底引用来源（前端平铺成"参考来源"）。
+
+        后台模式下，本轮进行途中才完成的其他后台任务还没汇报给模型，不算本轮的来源；
+        只有唤醒轮预置的 seed（即本批要汇报的结果带回的引用）才作数。
+        """
+        if bg_manager is not None:
+            return list(seed_citations or [])
+        return session.citations.turn_citations()
+
+    async def flush_message(*, final: bool = False) -> None:
+        nonlocal held_message, final_citations
+        if held_message is None:
+            return
+        data, held_message = held_message, None
+        # 正文里引用到的资料（[cN] 标记 → 引用对象），随 message.done 给前端渲染引用 chip
+        citations = session.citations.resolve(data.pop("text"))
+        if final:
+            citations = citations or _turn_fallback()
+            final_citations = citations
+        if citations:
+            data["citations"] = citations
+        await send(make_frame(ServerFrameType.MESSAGE_DONE, **data))
+
+    timings = _ToolTimings()
+    result = Runner.run_streamed(agent, input_items, context=deps, max_turns=MAX_TURNS, hooks=timings)
     async for ev in result.stream_events():
         if isinstance(ev, RawResponsesStreamEvent):
             await bridge.feed(ev)
         elif isinstance(ev, RunItemStreamEvent):
             if ev.name == "tool_called":
+                await flush_message()
                 # ToolCallItem 的 name/arguments 在 raw_item（FunctionCall）上
                 raw = getattr(ev.item, "raw_item", None)
                 name = getattr(raw, "name", "") or "?"
@@ -324,6 +501,17 @@ async def run_turn(
                 if call_id:
                     tool_meta[call_id] = {"name": name, "args": args, "t0": time.monotonic()}
                     await send(make_frame(ServerFrameType.TOOL_CALL_STARTED, id=call_id, name=name))
+                    if is_subagent_tool(name):
+                        # 子 agent 的调用：时间线上多一行它的过程（吉祥物 + 步骤）
+                        task = task_text(name, args)
+                        started_payload: Dict[str, Any] = {"id": call_id, "name": name, "task": task}
+                        if bg_manager is not None:
+                            started_at_ms = int(time.time() * 1000)
+                            bg_manager.prepare(call_id, started_at_ms)
+                            started_payload["started_at"] = started_at_ms
+                        else:
+                            spawn_bridge.begin(call_id, name, task)
+                        await send(make_frame(ServerFrameType.SUBAGENT_STARTED, **started_payload))
             elif ev.name == "tool_output":
                 raw = getattr(ev.item, "raw_item", None)
                 call_id = getattr(ev.item, "call_id", "") or getattr(raw, "call_id", "")
@@ -333,7 +521,29 @@ async def run_turn(
                 # 结果摘要给前端时间线与落库回放（与 AKS 同语义：基本全文，
                 # 防御性上限 2000 字符；前端 ToolResultBox 超过 8 行折叠中间行）
                 brief = str(output)[:2000]
-                time_ms = int((time.monotonic() - meta["t0"]) * 1000)
+                # 耗时取工具真正执行的时长（钩子记的）；没记到时退回"调用事件 → 结果事件"
+                #（0 毫秒是有效值，不能用 or 判断）
+                measured = timings.ms.pop(call_id, None)
+                time_ms = measured if measured is not None else int((time.monotonic() - meta["t0"]) * 1000)
+                record_extra: Dict[str, Any] = {}
+                if is_subagent_tool(meta["name"]):
+                    if bg_manager is not None:
+                        rejected = bg_manager.take_rejected(call_id)
+                        if rejected is not None:
+                            # 额度拒绝已在 dispatch 时发出 subagent.done，这里只随记录落库
+                            record_extra["subagent"] = rejected
+                        else:
+                            # 后台非阻塞：不发 subagent.done（由后台任务结束时异步发），
+                            # 这里先落当前快照（running 或极快任务已完成的终态）
+                            snap = bg_manager.snapshot_for_turn_record(call_id)
+                            if snap is not None:
+                                record_extra["subagent"] = snap
+                                dispatched_subagent_ids.append(call_id)
+                    else:
+                        # 同步模式：同一 id，先于 tool_call.completed 发
+                        record = spawn_bridge.take(call_id)
+                        await send(make_frame(ServerFrameType.SUBAGENT_DONE, id=call_id, **record))
+                        record_extra["subagent"] = record
                 await send(
                     make_frame(
                         ServerFrameType.TOOL_CALL_COMPLETED,
@@ -361,17 +571,31 @@ async def run_turn(
                         "arguments": parsed_args,
                         "result_brief": brief,
                         "time_ms": time_ms,
+                        **record_extra,
                     }
                 )
             elif ev.name == "message_output_created":
-                await send(
-                    make_frame(
-                        ServerFrameType.MESSAGE_DONE,
-                        role="assistant",
-                        finish_reason="stop",
-                        time_ms=int((time.monotonic() - started) * 1000),
-                    )
-                )
+                await flush_message()
+                held_message = {
+                    "role": "assistant",
+                    "finish_reason": "stop",
+                    "time_ms": int((time.monotonic() - started) * 1000),
+                    "text": message_text(ev.item),
+                }
+
+    # 流已结束：攥着的那条就是本轮最后一条助手消息
+    await flush_message(final=True)
+    # 最后一步没有正文（少见）时没有帧可带，引用只落库
+    final_citations = final_citations or _turn_fallback()
+
+    # 若流结束前有极快后台任务已完成，刷新落库记录里的最新快照，避免落旧的 running 态
+    if bg_manager is not None and dispatched_subagent_ids:
+        for tc in tool_records:
+            cid = tc.get("id")
+            if cid in dispatched_subagent_ids:
+                latest = bg_manager.snapshot_for_turn_record(cid)
+                if latest is not None:
+                    tc["subagent"] = latest
 
     # 会话推进：SDK 的完整对话（含工具轮）作为下一轮 input；
     # 附件轮的图片 part 置换为文字占位（D12，base64 不进后续轮与落库 items）
@@ -400,7 +624,7 @@ async def run_turn(
         )
     )
     logger.info(
-        f"turn done: session={session.session_id} user={deps.user_id} "
+        f"turn done: session={session.session_id} user={deps.user_id} trigger={trigger} "
         f"tools={tool_calls_count} wall={int((time.monotonic() - started) * 1000)}ms"
     )
 
@@ -408,13 +632,22 @@ async def run_turn(
     new_items = session.history[session.persisted_count:]
     session.persisted_count = len(session.history)
 
-    user_item: Dict[str, Any] = {"role": "user", "content": message}
-    # 防御：正常情况下 new_items[0] 就是 user item；切片错位时兜底
-    if new_items and new_items[0].get("role") == "user":
-        user_item = new_items[0]
-        assistant_items = new_items[1:]
-    else:
+    if trigger == "subagent":
+        # 自动唤醒轮：单条 assistant 行落库，items 完整保留 [系统通知 user item, *assistant_items]
+        user_item = (
+            new_items[0]
+            if new_items and new_items[0].get("role") == "user"
+            else {"role": "user", "content": message}
+        )
         assistant_items = new_items
+    else:
+        user_item = {"role": "user", "content": message}
+        # 防御：正常情况下 new_items[0] 就是 user item；切片错位时兜底
+        if new_items and new_items[0].get("role") == "user":
+            user_item = new_items[0]
+            assistant_items = new_items[1:]
+        else:
+            assistant_items = new_items
 
     assistant_content = _extract_assistant_text(assistant_items)
 
@@ -440,5 +673,9 @@ async def run_turn(
         finish_reason="stop",
         model=model or None,
         thinking_level=thinking_level or None,
-        attachments=attachments or [],
+        # 消息里的文件引用带来的附件只进本轮上下文，不记进消息行（气泡里是行内引用）
+        attachments=[a for a in (attachments or []) if not a.get("mentioned")],
+        citations=final_citations,
+        trigger=trigger,
+        dispatched_subagent_ids=dispatched_subagent_ids,
     )
