@@ -6,7 +6,8 @@
 # 官方 node 二进制直接拷进来（libstdc++6 为其动态链接依赖）。
 # auth-core 走本仓 third_party/ wheel（同 AKS），无兄弟仓 path 依赖。
 # 生产镜像用同目录 Dockerfile（全量 COPY + uv sync --no-dev）。
-FROM python:3.13-slim
+# 基础镜像锁 digest：镜像加速站对漂移 tag 的旧 digest 会 404（2026-12-16 部署事故根因），升级时换 digest
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -14,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 /usr/local/bin/node /usr/local/bin/node
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \

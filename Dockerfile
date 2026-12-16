@@ -10,14 +10,16 @@
 #      COPY third_party 必须在 uv sync 之前（uv.lock 指向 wheel 路径）。
 
 # ---- 阶段 1：Pyodide 运行时依赖（npm ci 按 lockfile 确定性安装） ----
-FROM node:22-bookworm-slim AS pyodide-deps
+# 本文件基础镜像引用（FROM / COPY --from 的 python/node，不含 ghcr uv）全锁 digest：
+# 镜像加速站对漂移 tag 的旧 digest 会 404（2026-12-16 prd/JP 部署事故根因），升级基础镜像时换 digest
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS pyodide-deps
 ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /deps
 COPY src/sandbox/sidecar/nodejs/package.json src/sandbox/sidecar/nodejs/package-lock.json ./
 RUN npm config set registry "$NPM_REGISTRY" && npm ci --omit=dev
 
 # ---- 阶段 2：服务镜像 ----
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
@@ -25,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 /usr/local/bin/node /usr/local/bin/node
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
