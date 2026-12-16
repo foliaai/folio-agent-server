@@ -61,6 +61,7 @@ class SubagentRecordEntry(PydanticBaseModel):
     status: Literal["running", "done", "failed", "cancelled", "rejected"] = Field("done", description="执行状态")
     steps: List[SubagentStepEntry] = Field(default_factory=list, description="过程")
     answer: str = Field("", description="它的结论（引用标记已按会话重排）")
+    web_sources: Optional[List[Dict[str, str]]] = None
     citations: List[Dict[str, Any]] = Field(
         default_factory=list, description="它带回的引用对象（知识系统产出，alias 已按会话重排）"
     )
@@ -129,6 +130,8 @@ class AgentMessage(BaseDocument):
     content: str = Field(default="", description="消息正文")
 
     # ========== assistant 专属 ==========
+    knowledge_scope: Optional[Dict[str, Any]] = None
+    web_sources: List[Dict[str, str]] = Field(default_factory=list)
     trigger: Optional[Literal["user", "subagent"]] = Field(
         None, description="触发来源（subagent=后台子任务完成后自动唤醒）"
     )

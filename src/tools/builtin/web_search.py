@@ -12,14 +12,17 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
-from agents import function_tool
+from urllib.parse import urlsplit
+
+from agents import RunContextWrapper, function_tool
 from loguru import logger
 
+from src.tools.registry import ToolDeps
 from src.utils.env_manager import get_env_manager
 
 
 @function_tool
-async def web_search(query: str, max_results: int = 5) -> str:
+async def web_search(ctx: RunContextWrapper[ToolDeps], query: str, max_results: int = 5) -> str:
     """搜索公开网络信息。适用于需要最新事实、外部资料、实时数据的场景。
 
     Args:
@@ -42,8 +45,14 @@ async def web_search(query: str, max_results: int = 5) -> str:
 
     lines = []
     for i, item in enumerate(resp.get("results", []), 1):
-        title = item.get("title", "")
-        url = item.get("url", "")
-        snippet = item.get("content", "")[:400]
+        title = (item.get("title") or "").strip()
+        url = (item.get("url") or "").strip()
+        snippet = (item.get("content") or "")[:400]
         lines.append(f"[{i}] {title}\n{url}\n{snippet}")
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.scheme in {"https", "http"} and parsed.hostname and parsed.username is None:
+            ctx.context.web_sources.setdefault(url, {"url": url, "title": title or parsed.hostname})
     return "\n\n".join(lines) or "no results"

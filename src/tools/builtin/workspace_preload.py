@@ -40,7 +40,7 @@ class PreloadResult:
 
 async def build_preload_files(deps: ToolDeps) -> PreloadResult:
     """会话工作空间 → 沙箱内存 FS 输入文件（无会话/无文件/超限都优雅降级）"""
-    if not deps.session_id:
+    if not deps.session_id or deps.knowledge_scope.strict:
         return PreloadResult()
     cm = get_config_manager()
     max_files = int(cm.get("sandbox.workspace.preload_max_files", 20))

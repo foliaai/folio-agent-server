@@ -17,6 +17,7 @@
 from fastapi import APIRouter
 
 from api.routes.v1.files import router as files_router
+from api.routes.v1.knowledge_preferences import router as knowledge_preferences_router
 from api.routes.v1.models import router as models_router
 from api.routes.v1.sessions import router as sessions_router
 from api.routes.ws.chat import router as ws_chat_router
@@ -32,6 +33,7 @@ router.include_router(files_router)
 
 # REST 路由（/api/v1/models，前端模型选择器）
 router.include_router(models_router, prefix="/api/v1/models")
+router.include_router(knowledge_preferences_router, prefix="/api/v1/knowledge-preferences")
 
 # REST 路由（/api/v1/sessions，前端历史会话侧栏）
 router.include_router(sessions_router, prefix="/api/v1/sessions")

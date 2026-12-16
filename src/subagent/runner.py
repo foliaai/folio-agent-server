@@ -52,6 +52,7 @@ class TurnContext:
     # 为 None 时退回同步模式（兼容独立执行器单测）
     bg_manager: Optional["BackgroundSubagentManager"] = None
     persist_barrier: Optional["TurnPersistBarrier"] = None
+    inline_question: str = ""
 
 
 async def run_guarded(turn: TurnContext, call_id: str, profile: SubagentProfile, body: Callable[[], Awaitable[str]]) -> str:
@@ -112,7 +113,11 @@ def build_subagent_tools(turn: TurnContext) -> List[Any]:
     from src.subagent.local import LocalRunner
 
     runners = {"knowledge": KnowledgeRunner(), "local": LocalRunner()}
-    return [runners[profile.kind].make_tool(turn, profile) for profile in BUILTIN_PROFILES]
+    return [
+        runners[profile.kind].make_tool(turn, profile)
+        for profile in BUILTIN_PROFILES
+        if profile.kind != "knowledge" or turn.deps.knowledge_scope.mode != "off"
+    ]
 
 
 def task_text(name: str, raw_args: str) -> str:

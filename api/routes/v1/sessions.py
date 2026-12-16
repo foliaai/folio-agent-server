@@ -108,6 +108,8 @@ def _to_message_item(m) -> dict:
         "session_id": m.session_id,
         "role": m.role,
         "trigger": getattr(m, "trigger", None),
+        "knowledge_scope": getattr(m, "knowledge_scope", None),
+        "web_sources": getattr(m, "web_sources", []),
         "content": m.content or "",
         "thinking": m.thinking,
         "thinking_ms": m.thinking_ms,

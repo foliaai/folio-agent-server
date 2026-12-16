@@ -170,5 +170,19 @@ class CitationRegistry:
                 self._next = max(self._next, no + 1)
 
 
+def cited_evidence(text: str, citations: List[Dict[str, Any]], *, check_paragraphs: bool = False) -> List[Dict[str, Any]]:
+    """Validate against this call only; older session aliases must not satisfy the check."""
+    available = {str(item.get("alias", "")).lower(): item for item in citations if item.get("chunk_id")}
+    used = list(dict.fromkeys(f"c{n}" for n in _alias_numbers_in(text)))
+    if not used or any(key not in available for key in used):
+        return []
+    if check_paragraphs:
+        for block in re.split(r"\n\s*\n", text.strip()):
+            lines = [line for line in block.splitlines() if not re.match(r"^#{1,6}\s+", line)]
+            if lines and not _CITATION_MARK.search("\n".join(lines)):
+                return []
+    return [available[key] for key in used]
+
+
 def _alias_numbers_in(text: str) -> List[int]:
     return [int(match.group(1)) for match in _CITATION_MARK.finditer(text or "")]

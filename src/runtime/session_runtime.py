@@ -33,6 +33,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from loguru import logger
 
 from src.runtime.agent_loop import SessionState, TurnRecord, run_turn
+from src.runtime.knowledge_scope import AUTO_SCOPE, KNOWLEDGE_REF, KnowledgeScope
 from src.runtime.ws_protocol import ServerFrameType, make_error_frame, make_frame
 from src.service.workspace.file_mentions import strip_file_refs
 from src.skills.mentions import strip_mentions
@@ -64,7 +65,8 @@ def _user_text(user_item: dict) -> str:
 
 def _title_text(user_item: dict) -> str:
     """会话标题用的文字：展示文本去掉消息里的技能 / MCP / 文件引用（空白压成单个空格）"""
-    return strip_file_refs(strip_mentions(_user_text(user_item), collapse=True), collapse=True)
+    text = KNOWLEDGE_REF.sub("", _user_text(user_item))
+    return strip_file_refs(strip_mentions(text, collapse=True), collapse=True)
 
 
 async def default_persist_turn(record: TurnRecord) -> None:
@@ -86,6 +88,8 @@ async def default_persist_turn(record: TurnRecord) -> None:
                 finish_reason=record.finish_reason,
                 citations=record.citations or None,
                 trigger="subagent",
+                knowledge_scope=record.knowledge_scope,
+                web_sources=record.web_sources,
             )
             first_msg = ""
         else:
@@ -95,6 +99,8 @@ async def default_persist_turn(record: TurnRecord) -> None:
                 user_item=record.user_item,
                 assistant_items=record.assistant_items,
                 attachments=record.attachments or None,
+                knowledge_scope=record.knowledge_scope,
+                web_sources=record.web_sources,
                 assistant_content=record.assistant_content,
                 thinking=record.thinking,
                 thinking_ms=record.thinking_ms,
@@ -161,6 +167,8 @@ class SessionRuntime:
         self._subscribers: Set[WsSendFn] = set()
         self._active_turn_task: Optional[asyncio.Task] = None
         self._active_turn_trigger: Optional[str] = None
+        # 首轮落库前也能通过 session.state 恢复；进程重启后以消息回放为准。
+        self._last_user_scope: Optional[KnowledgeScope] = None
         # 刚被 stop、还在收尾的那一轮：不再算"进行中"，不能挡住用户紧接着的新发言
         self._stopping_task: Optional[asyncio.Task] = None
         # 正在进行的那一轮唤醒所汇报的通知（被打断 / 被停掉时据此放回）
@@ -233,6 +241,8 @@ class SessionRuntime:
         }
         if running and self._active_turn_trigger:
             payload["turn_trigger"] = self._active_turn_trigger
+        if self._last_user_scope is not None:
+            payload["knowledge_scope"] = self._last_user_scope.snapshot()
         return payload
 
     def is_turn_running(self) -> bool:
@@ -255,6 +265,7 @@ class SessionRuntime:
         self,
         *,
         message: str,
+        knowledge_scope: KnowledgeScope = AUTO_SCOPE,
         model: str = "",
         thinking_level: str = "",
         auth_token: str = "",
@@ -282,7 +293,7 @@ class SessionRuntime:
 
         # 用户停掉过自动汇报的结果并入本轮上下文（只作参考，不进展示气泡）
         results_context = ""
-        if self._held_results:
+        if self._held_results and not knowledge_scope.strict:
             results_context = format_results_context(list(self._held_results))
             self._held_results.clear()
         # 把当前仍在跑的任务和刚被手动停止的任务编成尾部注记，只进本轮 LLM 输入；
@@ -296,17 +307,19 @@ class SessionRuntime:
         )
 
         self._active_turn_trigger = "user"
+        self._last_user_scope = knowledge_scope
         self._active_turn_task = asyncio.create_task(
             self._run_turn_task(
                 trigger="user",
                 message=message,
+                knowledge_scope=knowledge_scope,
                 model=model or None,
                 thinking_level=thinking_level or None,
                 attachments=attachments,
                 stubs_block=stubs_block,
                 image_parts=image_parts,
                 status_note=status_note,
-                consumed_cancelled_count=len(cancelled_snapshot),
+                consumed_cancelled_count=0 if knowledge_scope.strict else len(cancelled_snapshot),
             ),
             name=f"turn-user-{self.session_id}",
         )
@@ -375,15 +388,21 @@ class SessionRuntime:
         # 唤醒时若仍有其他后台任务在跑，附上当前运行清单避免主模型重复派发
         status_note = format_status_note(self.bg_manager.running_runs(), [])
         subagent_ids = [note.call_id for note in batch]
+        # 合并汇报时不能借下一轮或另一个任务的权限范围重新查库。
+        scope = batch[0].knowledge_scope
+        if any(note.knowledge_scope != scope or KNOWLEDGE_REF.search(note.question) for note in batch):
+            scope = KnowledgeScope(mode="off")
 
         self._active_turn_trigger = "subagent"
         self._active_turn_task = asyncio.create_task(
             self._run_turn_task(
                 trigger="subagent",
                 message=prompt,
+                knowledge_scope=scope,
                 model=self.last_model,
                 thinking_level=self.last_thinking_level,
                 seed_citations=seed_citations,
+                seed_web_sources={s["url"]: s for note in batch for s in note.web_sources},
                 status_note=status_note,
                 subagent_ids=subagent_ids,
             ),
@@ -400,12 +419,14 @@ class SessionRuntime:
         *,
         trigger: str,
         message: str,
+        knowledge_scope: KnowledgeScope = AUTO_SCOPE,
         model: Optional[str] = None,
         thinking_level: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
         stubs_block: str = "",
         image_parts: Optional[List[Dict[str, Any]]] = None,
         seed_citations: Optional[List[Dict[str, Any]]] = None,
+        seed_web_sources: Optional[Dict[str, Dict[str, str]]] = None,
         status_note: str = "",
         subagent_ids: Optional[List[str]] = None,
         consumed_cancelled_count: int = 0,
@@ -416,6 +437,8 @@ class SessionRuntime:
             if trigger == "user":
                 await self.broadcast(make_frame(ServerFrameType.SESSION_READY, session_id=self.session_id))
             started_payload: Dict[str, Any] = {"session_id": self.session_id, "trigger": trigger}
+            if knowledge_scope != AUTO_SCOPE:
+                started_payload["knowledge_scope"] = knowledge_scope.snapshot()
             if subagent_ids:
                 started_payload["subagent_ids"] = subagent_ids
             await self.broadcast(make_frame(ServerFrameType.TURN_STARTED, **started_payload))
@@ -424,6 +447,8 @@ class SessionRuntime:
                 user_id=self.user_id,
                 auth_token=self.last_auth_token,
                 agent_id="homepage",
+                knowledge_scope=knowledge_scope,
+                web_sources=seed_web_sources or {},
                 session_id=self.session_id,
             )
             record = await run_turn(

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 
-from src.runtime.citations import drop_nav_marks
+from src.runtime.citations import cited_evidence, drop_nav_marks
 from src.subagent.knowledge.client import AksChatTurnClient
 from src.subagent.knowledge.steps import frame_to_phase, frame_to_step
 from src.subagent.profile import KNOWLEDGE_PROFILE, SubagentProfile
@@ -48,12 +48,23 @@ class KnowledgeRunner:
                 await on_phase(phase)
 
         client = AksChatTurnClient(token=turn.deps.auth_token)
-        result = await client.stream(question, on_event)
+        scope = turn.deps.knowledge_scope
+        ids = scope.inline_ids(turn.inline_question) if turn.inline_question else scope.knowledge_base_ids
+        result = await client.stream(
+            question, on_event, knowledge_base_ids=ids,
+            inline_knowledge=bool(turn.inline_question), strict=scope.strict,
+        )
 
         # 引用编号在会话内重排：回答正文里的标记和引用对象的 alias 一起改。
         # 重排之前先把没法渲染的导航编号标记清掉（[c14-s15] 并成 [c14] 再跟着重排）
-        registered = turn.session.citations.register(result.citations)
-        answer = registered.renumber(drop_nav_marks(result.answer))
+        text = drop_nav_marks(result.answer)
+        citations = result.citations
+        if scope.strict:
+            citations = cited_evidence(text, [c for c in citations if c.get("knowledge_base_id") in ids])
+            if not citations:
+                return "指定资料不足，无法依据当前资料确认。", [], result.stats, ""
+        registered = turn.session.citations.register(citations)
+        answer = registered.renumber(text)
 
         stats: Dict[str, Any] = dict(result.stats)
         if result.usage.get("total_tokens"):
@@ -63,6 +74,8 @@ class KnowledgeRunner:
 
     def make_tool(self, turn: TurnContext, profile: SubagentProfile = KNOWLEDGE_PROFILE) -> Any:
         async def invoke(ctx: Any, question: str) -> str:
+            # The model may paraphrase or reorder arguments. Only the real user message fixes scope.
+            question = turn.inline_question or question
             # 父侧工具调用 id：步骤帧、记录、时间线上的那一行都靠它对应
             call_id = str(getattr(ctx, "tool_call_id", "") or "")
 
@@ -75,6 +88,7 @@ class KnowledgeRunner:
                     body=lambda on_step, on_phase: self.run_body(turn, question, on_step, on_phase),
                     limits=turn.limits,
                     session=turn.session,
+                    knowledge_scope=turn.deps.knowledge_scope,
                     persist_barrier=turn.persist_barrier,
                 )
                 return text

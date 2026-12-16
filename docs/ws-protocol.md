@@ -5,6 +5,33 @@
 
 ## C→S 帧
 
+首页 `start.data` 另支持 `knowledge_scope`：省略或 `{"mode":"auto"}` 按需检索全部可读库；
+`{"mode":"selected","knowledge_base_ids":["kb_a","kb_b"]}` 仅限所选库，由 AKS 校验；
+`{"mode":"off"}` 不提供知识工具。仅 selected 接受 ID，空选择或格式错误返回 `error{phase:"start"}`。
+每轮独立发送，修改不取消此前任务、也不清空历史。`turn.started` 和消息回放的 assistant 行携带本轮
+`knowledge_scope`（缺省为自动）；恢复会话时取最近一次用户发起的轮次，忽略自动汇报。
+`session.state.knowledge_scope` 若存在则为运行时最近一次用户发言的范围，包含还未落库的轮次。
+
+首页 `@` 知识资料直接保留在 `message` 的原位置，例如
+`依据[@规范](kb://kb_a/folder/f1)检查[@方案](kb://kb_b/file/f2)，再对照[@法规](kb://kb_c)`。
+显示名的 `\`、`[`、`]` 使用工作区文件相同的反斜杠转义。最多 20 个不同目标，重复出现仍保留。
+知识任务只接受原句；AKS `/api/chat/turns/scoped` 重新判权并将真实名称原位代入。
+同库多个目标取并集（文件夹含子目录，显式整库包含全库），必须在选择器范围内。
+引用只约束本轮，历史和选择器仍保存用户的会话范围，不持久化解析后的文件集合。
+
+`knowledge_scope.strict: true` 仅允许 `selected` 或本轮有知识引用的 `auto`。
+使用隔离的知识对话，不附带历史、工作区、外部工具或联网搜索。只有 AKS 返回本轮有效片段后，
+才将原句和证据交给只开放无预载、无网络沙箱的主模型；核对返回的段落及引用编号后才发送正文。
+仅在严格模式下 `content.delta` 一次返回整段。关闭知识库、缺少目标或混入附件、技能、MCP 时拒绝发送。
+普通请求沿用 `/api/chat/turns`。部署顺序为 AKS、Agent、Web，旧 AKS 不支持新路径时不回退。
+
+`POST /api/knowledge/base/mentions` 按名称查可读目录和文件；`GET/PATCH /api/v1/knowledge-preferences`
+维护账号下的收藏、最近使用和组合（`favorite/recent/save/remove`），只存快捷方式，不授予权限。
+
+`message.done`（最终回答）、`subagent.done`（后台调研）与相应回放记录可携带
+`web_sources: [{title, url}]`。这是本轮联网搜索返回的去重网页，不等于正文逐条引用；
+后台任务的来源随该任务的汇报返回，不并入派发轮或其他用户轮。
+
 | 帧 | 载荷 | 说明 |
 |---|---|---|
 | `start` | `{message, model?, thinking_level?, session_id?, attachments?}` | 开始一轮主对话；同会话同时只允许一个进行中主 turn（后台子智能体运行期间仍可正常 `start`）。model 须在 `/api/v1/models` 清单内（服务端强制）；thinking_level 为 pi 标准档位（off/minimal/low/medium/high/xhigh/max），经 registry+adapter 翻译为厂商参数；attachments 为 `[{file_id, kind}]`，会话附件（见《会话附件与工作空间设计》§6.2）。**message 里的技能 / MCP 引用**（agent-server 专属，2026-12-10；输入框「/」菜单的选中项）：技能 `[$名字](skill://技能名)`、MCP 服务 `[@名字](mcp://服务)`、MCP 单个工具 `[@名字](mcp://服务/工具)`，可出现在文字任意位置、可多个。服务端解析全文：技能正文由模型自己调 `skill_view` 加载（不拼进消息）；引用了 MCP 时本轮外部工具只开放被引用的服务 / 工具，对不上可用工具的拼一段隐藏注记进当轮 user 消息尾部（展示与回放按 `[指定技能与工具]` 标记剥离）。只有引用、没有问题文字时回 `error{phase:"start", error:"empty message"}`。**message 里的文件 / 分组引用**（agent-server 专属，2026-12-10；输入框「@」菜单的选中项、工作区「添加到聊天」与拖拽）：文件 `[@文件名](file://文件ID)`、分组 `[@组名](folder://分组)`（分组 = 工作区的来源分组 `upload` / `agent`）。服务端把引用到的文件（分组展开成组内全部就绪的文件）并入本轮的附件装配，与 attachments 里的文件同一套校验与存根；帧没有新增字段，这些文件不计入 `attachments`、也不落进用户行的 `attachments`（气泡里显示的是行内引用）。帧附件与引用合计超过 20 个、引用的文件不存在或不可用时回 `error{phase:"start"}`。落库、回放、气泡用的都是 message 原文；会话标题取去掉引用后的问题文字。见 [ADR-0006](adr/0006-首页技能层与斜杠指定.md)、[ADR-0007](adr/0007-消息里的文件引用.md) |

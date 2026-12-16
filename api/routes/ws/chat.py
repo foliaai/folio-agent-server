@@ -27,15 +27,14 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
-import asyncio
+import base64
 import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from loguru import logger
 
-import base64
-
 from api.dependencies.auth import get_current_user_id_ws
+from src.runtime.knowledge_scope import KNOWLEDGE_REF, KnowledgeScope
 from src.runtime.session_runtime import SessionRuntime, session_runtime_registry
 from src.runtime.ws_protocol import (
     ClientFrameType,
@@ -65,7 +64,7 @@ def _has_question(message: str) -> bool:
     引用（[$名字](skill://…) / [@名字](mcp://…) / [@名字](file://…) / [@名字](folder://…)）
     只是标明这条消息用哪些技能与工具、点名哪些文件，单有引用不成问题——与空消息同样拒绝。
     """
-    return bool(strip_file_refs(strip_mentions(message)).strip())
+    return bool(strip_file_refs(strip_mentions(KNOWLEDGE_REF.sub("", message))).strip())
 
 
 def _dev_bypass_enabled() -> bool:
@@ -310,6 +309,20 @@ async def chat_ws(ws: WebSocket):
                 await send_safe(make_error_frame("start", "empty message"))
                 continue
 
+            try:
+                scope = KnowledgeScope.model_validate(data.get("knowledge_scope", {"mode": "auto"}))
+            except ValueError:
+                await send_safe(make_error_frame("start", "知识库范围无效，请重新选择"))
+                continue
+            try:
+                scope.inline_ids(message)
+                if scope.strict and (data.get("attachments") or strip_file_refs(message) != message
+                                     or strip_mentions(message) != message):
+                    raise ValueError("仅依据资料回答时不使用工作区、技能或 MCP，请移除这些引用或关闭该模式")
+            except ValueError as exc:
+                await send_safe(make_error_frame("start", str(exc)))
+                continue
+
             # 模型白名单：清单外模型直接拒（不透传——DIY/前端的模型边界在服务端强制）
             model = (data.get("model") or "").strip()
             if model:
@@ -386,6 +399,7 @@ async def chat_ws(ws: WebSocket):
 
             started = await rt.start_user_turn(
                 message=message,
+                knowledge_scope=scope,
                 model=model,
                 thinking_level=(data.get("thinking_level") or "").strip(),
                 auth_token=auth_token,

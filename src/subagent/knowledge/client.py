@@ -24,7 +24,6 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import httpx
-from loguru import logger
 
 from src.subagent.guardrails import SubagentError
 from src.utils.http_env import trust_env
@@ -81,19 +80,31 @@ class AksChatTurnClient:
         self._transport = transport
         self._trust_env = trust_env(self._base)
 
-    async def stream(self, query: str, on_event: EventFn) -> AksTurnResult:
+    async def stream(
+        self, query: str, on_event: EventFn, *, knowledge_base_ids: Tuple[str, ...] = (),
+        inline_knowledge: bool = False, strict: bool = False,
+    ) -> AksTurnResult:
         """跑一轮对话。步骤级事件经 on_event 交出去，返回最终结果。
 
         知识系统报错抛 AksTurnFailed；连不上、协议不对抛 AksTurnError。
         """
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        payload: Dict[str, Any] = {"query": query}
+        if knowledge_base_ids:
+            payload["knowledge_base_ids"] = list(knowledge_base_ids)
+        if inline_knowledge:
+            payload["inline_knowledge"] = True
+        if strict:
+            payload["strict"] = True
+        # Older AKS versions ignore unknown JSON keys. Never send a narrowed request to that route.
+        path = f"{TURN_PATH}/scoped" if strict or inline_knowledge else TURN_PATH
         result: Optional[AksTurnResult] = None
         try:
             async with httpx.AsyncClient(
                 timeout=TIMEOUT, transport=self._transport, trust_env=self._trust_env
             ) as http:
                 async with http.stream(
-                    "POST", f"{self._base}{TURN_PATH}", json={"query": query}, headers=headers
+                    "POST", f"{self._base}{path}", json=payload, headers=headers
                 ) as resp:
                     if resp.status_code != 200:
                         body = (await resp.aread())[:300].decode("utf-8", errors="replace").strip()

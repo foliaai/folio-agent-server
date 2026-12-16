@@ -90,6 +90,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         usage: Optional[Dict[str, Any]] = None,
         finish_reason: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        knowledge_scope: Optional[Dict[str, Any]] = None,
+        web_sources: Optional[List[Dict[str, str]]] = None,
         citations: Optional[List[Dict[str, Any]]] = None,
     ) -> int:
         """
@@ -116,6 +118,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
                     session_id=session_id,
                     user_id=user_id,
                     role="assistant",
+                    knowledge_scope=knowledge_scope,
+                    web_sources=web_sources or [],
                     content=assistant_content,
                     thinking=thinking,
                     thinking_ms=thinking_ms,
@@ -148,6 +152,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         finish_reason: Optional[str] = None,
         citations: Optional[List[Dict[str, Any]]] = None,
         trigger: str = "subagent",
+        knowledge_scope: Optional[Dict[str, Any]] = None,
+        web_sources: Optional[List[Dict[str, str]]] = None,
     ) -> int:
         """
         落单条 assistant 行（后台子任务完成后的自动唤醒轮）。
@@ -161,6 +167,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
                 session_id=session_id,
                 user_id=user_id,
                 role="assistant",
+                knowledge_scope=knowledge_scope,
+                web_sources=web_sources or [],
                 trigger=trigger,  # type: ignore[arg-type]
                 content=assistant_content,
                 thinking=thinking,

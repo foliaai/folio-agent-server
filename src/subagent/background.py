@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tupl
 
 from loguru import logger
 
+from src.runtime.knowledge_scope import AUTO_SCOPE, KnowledgeScope
 from src.runtime.ws_protocol import ServerFrameType, make_frame
 from src.subagent.bridge import SendFn, upsert_step
 from src.subagent.guardrails import SubagentLimits
@@ -83,6 +84,8 @@ class SubagentNotification:
     status: Literal["done", "failed"]
     result_text: str
     citations: List[Dict[str, Any]] = field(default_factory=list)
+    web_sources: List[Dict[str, str]] = field(default_factory=list)
+    knowledge_scope: KnowledgeScope = AUTO_SCOPE
 
 
 @dataclass
@@ -95,6 +98,8 @@ class BackgroundRun:
     question: str
     started_at: int
     started_mono: float
+    web_sources: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    knowledge_scope: KnowledgeScope = AUTO_SCOPE
     status: Literal["running", "done", "failed", "cancelled"] = "running"
     steps: List[Dict[str, Any]] = field(default_factory=list)
     phase: Optional[str] = None
@@ -211,6 +216,8 @@ class BackgroundSubagentManager:
         body: BgBodyFn,
         limits: SubagentLimits,
         session: Any,
+        knowledge_scope: KnowledgeScope = AUTO_SCOPE,
+        web_sources: Optional[Dict[str, Dict[str, str]]] = None,
         persist_barrier: Optional[TurnPersistBarrier] = None,
     ) -> Tuple[str, bool]:
         """校验额度并启动后台协程，立即返回 (回给父模型的文本, 是否已后台派发)。"""
@@ -243,6 +250,8 @@ class BackgroundSubagentManager:
             question=question,
             started_at=started_at,
             started_mono=started_mono,
+            web_sources=web_sources if web_sources is not None else {},
+            knowledge_scope=knowledge_scope,
             persist_barrier=persist_barrier,
         )
         self._runs[call_id] = run
@@ -324,6 +333,8 @@ class BackgroundSubagentManager:
                 "citations": list(citations or []),
                 "stats": {**(stats or {}), "time_ms": elapsed_ms},
             }
+            if run.web_sources:
+                record["web_sources"] = list(run.web_sources.values())
             run.status = "done"
             run.phase = None
             run.record = record
@@ -338,8 +349,10 @@ class BackgroundSubagentManager:
                     name=run.name,
                     label=run.label,
                     question=run.question,
+                    knowledge_scope=run.knowledge_scope,
                     status="done",
                     result_text=formatted_result,
+                    web_sources=list(run.web_sources.values()),
                     citations=list(citations or []),
                 )
             )
@@ -406,6 +419,7 @@ class BackgroundSubagentManager:
                     name=run.name,
                     label=run.label,
                     question=run.question,
+                    knowledge_scope=run.knowledge_scope,
                     status="failed",
                     result_text=fail_text,
                     citations=[],

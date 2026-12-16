@@ -17,7 +17,9 @@
 =================================================="""
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, List
+
+from src.runtime.knowledge_scope import AUTO_SCOPE, KnowledgeScope
 
 
 @dataclass
@@ -28,6 +30,9 @@ class ToolDeps:
     auth_token: str = ""      # 透传知识系统（子 agent 查知识库时带用户的登录令牌）
     agent_id: str = "homepage"
     session_id: str = ""
+    knowledge_scope: KnowledgeScope = AUTO_SCOPE
+    # 从搜索服务的结构化结果采集，不从模型正文或截断的工具摘要推断来源。
+    web_sources: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass

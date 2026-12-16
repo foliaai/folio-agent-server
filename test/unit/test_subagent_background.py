@@ -17,11 +17,14 @@ from db.mongodb.models.agent_message import AgentMessage, SubagentRecordEntry, T
 from db.mongodb.repositories.agent_message_repo import AgentMessageRepository
 from src.runtime import agent_loop
 from src.runtime.agent_loop import SessionState
+from src.runtime.knowledge_scope import KnowledgeScope
 from src.runtime.session_runtime import SessionRuntime, SessionRuntimeRegistry
 from src.runtime.ws_protocol import ClientFrameType, parse_client_frame
 from src.subagent.guardrails import SubagentLimits
+from src.subagent import local
 from src.subagent.knowledge import runner as knowledge_runner_mod
 from src.subagent.knowledge.client import AksChatTurnClient
+from src.tools.builtin.web_search import web_search
 from test.unit.test_subagent_local import (
     _FakeGateway,
     _text_turn,
@@ -455,6 +458,41 @@ async def test_background_failure_carries_error_and_wakes_up_honestly(env):
     await rt.shutdown()
 
 
+@pytest.mark.parametrize("background", [False, True])
+async def test_search_sources_survive_summary_truncation_and_replay(env, monkeypatch, background):
+    sources = [{"url": f"https://example.org/{i}", "title": f"Page {i}"} for i in range(6)]
+
+    async def search(self, **kwargs):
+        return {"results": [{**s, "content": "x" * 400} for s in [*sources, sources[0]]]}
+
+    monkeypatch.setattr("tavily.AsyncTavilyClient.search", search)
+    monkeypatch.setattr("src.tools.builtin.web_search.get_env_manager",
+                        lambda: SimpleNamespace(get_tavily_api_key=lambda: "fixture"))
+    if background:
+        gateway = _FakeGateway(_tool_call_turn("search", "test"), _text_turn("research"))
+        monkeypatch.setattr(local, "get_chat_model", lambda model=None: gateway.model())
+        monkeypatch.setattr(local, "build_homepage_tools", lambda: [web_search])
+        call = ("r1", "ask_research_agent", '{"task":"test"}')
+        _QueueScriptedRunner.reset([("", [call]), ("dispatched", [])], [("report", [])])
+    else:
+        call = ("w1", "web_search", '{"query":"test","max_results":7}')
+        _QueueScriptedRunner.reset([("", [call]), ("report", [])])
+
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="search")
+        await wait_until(lambda: len(env.persisted_turns) == (2 if background else 1))
+        replies = [f["data"] for f in frames if f["type"] == "message.done"]
+        if background:
+            assert "web_sources" not in replies[0]
+            sub = next(f["data"] for f in frames if f["type"] == "subagent.done")
+            assert SubagentRecordEntry(**sub).web_sources == sources
+        assert replies[-1]["web_sources"] == sources
+        assert env.persisted_turns[-1][1].web_sources == sources
+    finally:
+        await rt.shutdown()
+
+
 async def test_local_research_subagent_runs_detached_in_background(env, monkeypatch):
     install_local(
         monkeypatch,
@@ -559,6 +597,131 @@ def _fast_result(label, filename):
 
 def _wakeup_starts(frames):
     return [f["data"] for f in frames if f["type"] == "turn.started" and f["data"]["trigger"] == "subagent"]
+
+
+@pytest.mark.parametrize("raw", [
+    {}, {"mode": "unknown"}, {"mode": "selected"}, {"mode": "selected", "knowledge_base_ids": []},
+    {"mode": "selected", "knowledge_base_ids": ["a", " "]},
+    {"mode": "off", "knowledge_base_ids": ["a"]}, {"mode": "auto", "knowledge_base_ids": []},
+])
+def test_invalid_knowledge_scope_is_not_auto(raw):
+    """AC-P1-01: invalid selections must never become unrestricted AKS requests."""
+    with pytest.raises(ValueError):
+        KnowledgeScope.model_validate(raw)
+
+
+async def test_inline_knowledge_position_and_snapshot(env):
+    """AC-P2-01/02/03: original interleaving, not an appended list or a model-selected scope."""
+    raw = r"根据 [@A\[1\]](kb://team/file/a) 检查 [@B](kb://public/folder/b)，再对照 [@C](kb://team/file/a)"
+    requests = []
+
+    def aks(req):
+        assert req.url.path == "/api/chat/turns/scoped"
+        requests.append(json.loads(req.content))
+        return _fast_result("A", "A.pdf")(req)
+
+    env.aks_handlers = [aks]
+    call = ("p1", "ask_knowledge_agent", json.dumps({"question": "rewrite"}))
+    _QueueScriptedRunner.reset([("", [call]), ("started", [])], [("A[c1]", [])])
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message=raw)
+        await wait_until(lambda: len(env.persisted_turns) == 2)
+        assert requests == [{"query": raw, "knowledge_base_ids": ["team", "public"], "inline_knowledge": True}]
+        assert env.persisted_turns[0][1].user_item["content"] == raw
+        assert _QueueScriptedRunner.seen_inputs[0] == raw
+        assert rt.state_payload()["knowledge_scope"] == {"mode": "auto"}
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("answer", ["无依据", "错误来源[c4]", "证据[c1]", "证据[c1]\n\n额外推测"])
+async def test_evidence_only(env, answer, monkeypatch):
+    """AC-P2-06: no unrelated chat history, no external tools or unvalidated streamed answer."""
+    scope = KnowledgeScope(mode="selected", knowledge_base_ids=("team",), strict=True)
+    requests = []
+
+    def aks(req):
+        requests.append(json.loads(req.content))
+        citation = {**cite("c1", "a.pdf"), "knowledge_base_id": "team"}
+        return httpx.Response(200, text=sse(("result", {"answer": answer, "citations": [citation]})))
+
+    async def review(agent, items, *, context, max_turns):
+        assert [t.name for t in agent.tools] == ["code_execute"]
+        assert context.session_id == context.auth_token == ""
+        assert len(items) == 2 and items[0] == {"role": "user", "content": "查资料"}
+        return SimpleNamespace(final_output=answer)
+
+    monkeypatch.setattr(_QueueScriptedRunner, "run", staticmethod(review), raising=False)
+
+    env.aks_handlers = [aks]
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="查资料", knowledge_scope=scope)
+        await wait_until(lambda: len(env.persisted_turns) == 1)
+        assert requests == [{"query": "查资料", "knowledge_base_ids": ["team"], "strict": True}]
+        text = "".join(f["data"]["text"] for f in frames if f["type"] == "content.delta")
+        assert text == env.persisted_turns[0][1].assistant_content
+        if answer == "证据[c1]":
+            assert text == answer
+        else:
+            assert answer not in text and "资料不足" in text
+    finally:
+        await rt.shutdown()
+
+
+def test_inline_constraints():
+    ref = "[@A](kb://team/file/a)"
+    for scope in [KnowledgeScope(mode="off"), KnowledgeScope(mode="selected", knowledge_base_ids=("other",))]:
+        with pytest.raises(ValueError):
+            scope.inline_ids(ref)
+    with pytest.raises(ValueError):
+        KnowledgeScope(mode="auto").inline_ids(ref + "[@B](kb://other/file/)")
+    with pytest.raises(ValueError):
+        KnowledgeScope(mode="auto", strict=True).inline_ids("no refs")
+    with pytest.raises(ValueError):
+        KnowledgeScope(mode="off", strict=True)
+
+
+async def test_selected_knowledge_then_off_during_background_run(env, monkeypatch):
+    """AC-P1-02: the task retains its selection; the next turn has no knowledge tool."""
+    requests, tools = [], []
+    release = asyncio.Event()
+
+    async def aks(req):
+        requests.append(json.loads(req.content))
+        await release.wait()
+        return _fast_result("A", "A.pdf")(req)
+
+    original = _QueueScriptedRunner.run_streamed
+
+    def capture(agent, *args, **kwargs):
+        tools.append({t.name for t in agent.tools})
+        return original(agent, *args, **kwargs)
+
+    monkeypatch.setattr(_QueueScriptedRunner, "run_streamed", staticmethod(capture))
+    env.aks_handlers = [aks]
+    call = ("p1", "ask_knowledge_agent", json.dumps({"question": "compare", "knowledge_base_ids": ["C"]}))
+    _QueueScriptedRunner.reset([("", [call]), ("started", [])], [("hello", [])], [("A[c1]", [])])
+    rt, frames, _ = make_runtime(env)
+    raw = {"mode": "selected", "knowledge_base_ids": ["A", "B"]}
+    try:
+        await rt.start_user_turn(message="compare", knowledge_scope=KnowledgeScope.model_validate(raw))
+        assert rt.state_payload()["knowledge_scope"] == raw
+        await wait_until(lambda: len(env.persisted_turns) == 1 and bool(requests))
+        await rt.start_user_turn(message="hello", knowledge_scope=KnowledgeScope(mode="off"))
+        await wait_until(lambda: len(env.persisted_turns) == 2)
+        release.set()
+        await wait_until(lambda: len(env.persisted_turns) == 3)
+        assert requests == [{"query": "compare", "knowledge_base_ids": ["A", "B"]}]
+        assert "ask_knowledge_agent" not in tools[1] and "ask_research_agent" in tools[1]
+        assert [record.knowledge_scope for _, record in env.persisted_turns] == [raw, {"mode": "off"}, raw]
+        assert rt.state_payload()["knowledge_scope"] == {"mode": "off"}
+        assert [f["data"]["knowledge_scope"] for f in frames if f["type"] == "turn.started"] == [
+            raw, {"mode": "off"}, raw,
+        ]
+    finally:
+        await rt.shutdown()
 
 
 async def test_user_message_preempts_wakeup_reply_and_the_report_follows_afterwards(env):

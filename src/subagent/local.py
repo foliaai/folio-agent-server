@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from agents import Agent, ModelSettings, RunItemStreamEvent
@@ -144,15 +145,19 @@ class LocalRunner:
 
             # 后台非阻塞路径（生产会话）：立刻派发并返回句柄，子循环用独立 ToolContext 跑
             if turn.bg_manager is not None:
+                # 调研可能与主轮或其他调研并发，搜索来源只归属当前任务。
+                child_turn = replace(turn, deps=replace(turn.deps, web_sources={}))
                 text, _ = turn.bg_manager.dispatch(
                     call_id=call_id,
                     profile=profile,
                     question=task,
                     body=lambda on_step, _on_phase: self.run_body(
-                        turn, profile, call_id, task, on_step, ctx=None
+                        child_turn, profile, call_id, task, on_step, ctx=None
                     ),
                     limits=turn.limits,
                     session=turn.session,
+                    knowledge_scope=turn.deps.knowledge_scope,
+                    web_sources=child_turn.deps.web_sources,
                     persist_barrier=turn.persist_barrier,
                 )
                 return text
