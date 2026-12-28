@@ -53,6 +53,7 @@ class TurnContext:
     bg_manager: Optional["BackgroundSubagentManager"] = None
     persist_barrier: Optional["TurnPersistBarrier"] = None
     inline_question: str = ""
+    knowledge_root: Any = None
 
 
 async def run_guarded(turn: TurnContext, call_id: str, profile: SubagentProfile, body: Callable[[], Awaitable[str]]) -> str:

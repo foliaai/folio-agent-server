@@ -227,6 +227,15 @@ async def chat_ws(ws: WebSocket):
             return
     await ws.accept()
     auth_token = ws.query_params.get("token", "")
+    if not _dev_bypass_enabled():
+        auth_token = auth_token or ws.query_params.get("user_id", "")
+        if not auth_token.strip():
+            for item in ws.headers.get("sec-websocket-protocol", "").split(","):
+                candidate = item.strip().partition(".")[2]
+                if candidate:
+                    auth_token = candidate
+                    break
+        auth_token = auth_token.strip()
     logger.info(f"ws chat connected: user={user_id}")
 
     subscribed_runtime: SessionRuntime | None = None
