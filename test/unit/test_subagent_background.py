@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from agents import RunItemStreamEvent, set_tracing_disabled
+from agents import RunItemStreamEvent, Runner, set_tracing_disabled
 from agents.tool_context import ToolContext
 
 from api.routes.v1.sessions import _build_segments, _to_message_item
@@ -23,10 +23,13 @@ from src.runtime.ws_protocol import ClientFrameType, parse_client_frame
 from src.subagent.guardrails import SubagentLimits
 from src.subagent import local
 from src.subagent.knowledge import runner as knowledge_runner_mod
-from src.subagent.knowledge.client import AksChatTurnClient
+from src.subagent.knowledge.client import AksChatTurnClient, AksTurnResult
 from src.tools.builtin.web_search import web_search
+from src.tools import knowledge_mcp as km
 from test.unit.test_subagent_local import (
     _FakeGateway,
+    _call_delta,
+    _chunk,
     _text_turn,
     _tool_call_turn,
     install as install_local,
@@ -78,6 +81,7 @@ class _ScriptedRun:
         self.input_items = input_items
         self.context = context
         self.script = script  # list of (text, calls[, gate_event])
+        self.raw_responses = [object() for _ in script]
         self.hooks = hooks
         self.items = []
         self.context_wrapper = SimpleNamespace(usage=None)
@@ -203,7 +207,7 @@ async def test_background_dispatch_does_not_block_main_chat_and_auto_wakes_up(en
             ("phase", {"value": "thinking"}),
             ("tool_call.started", {"id": "t1", "name": "search_knowledge_base"}),
             ("tool_call.completed", {"id": "t1", "name": "search_knowledge_base", "args": {"query_text": "FastSegFormer"}, "result_brief": "命中 5 段", "items_added": 5, "time_ms": 300}),
-            ("result", {"answer": "FastSegFormer 用 PoolFormer 骨干[c1]。", "citations": [cite("c1", "FastSegFormer.pdf")], "stats": {"rounds": 2, "tool_calls": 1}, "usage": {"total_tokens": 5000}}),
+            ("result", {"answer": "FastSegFormer 用 PoolFormer 骨干[c1]。", "citations": [cite("c1", "FastSegFormer.pdf")], "stats": {"rounds": 2, "tool_calls": 1, "time_ms": 250.0}, "usage": {"total_tokens": 5000}}),
         )
         return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
@@ -224,6 +228,8 @@ async def test_background_dispatch_does_not_block_main_chat_and_auto_wakes_up(en
     assert await rt.start_user_turn(message="帮我查 FastSegFormer") is True
     await wait_until(lambda: any(f["type"] == "turn.done" for f in frames))
     assert not release_aks.is_set(), "Turn 1 在后台任务完成前就已结束"
+    done = next(f["data"] for f in frames if f["type"] == "turn.done")
+    assert (done["rounds"], done["model_requests"]) == (1, 2)  # AC-AGT-006
     assert not rt.is_turn_running(), "主对话已解锁"
     assert rt.bg_manager.has_running(), "子智能体仍在后台跑"
     assert not any(f["type"] == "subagent.done" for f in frames), "派发轮结束时不发 subagent.done"
@@ -250,6 +256,15 @@ async def test_background_dispatch_does_not_block_main_chat_and_auto_wakes_up(en
     # 检查 subagent.done 与回写
     (sub_done,) = [f["data"] for f in frames if f["type"] == "subagent.done"]
     assert sub_done["id"] == "p1" and sub_done["status"] == "done" and sub_done["session_id"] == "s-bg"
+    for key in (
+        "subagent_queue_ms",
+        "aks_client_time_ms",
+        "aks_transport_overhead_ms",
+        "subagent_result_processing_ms",
+        "subagent_dispatch_overhead_ms",
+    ):
+        assert key in sub_done["stats"], key
+    assert sub_done["stats"]["subagent_queue_ms"] > 0
     assert env.patched[0][1] == "p1" and env.patched[0][2]["status"] == "done"
 
     # 检查自动唤醒 turn.started 与单条 assistant 落库结构
@@ -610,6 +625,307 @@ def test_invalid_knowledge_scope_is_not_auto(raw):
         KnowledgeScope.model_validate(raw)
 
 
+@pytest.fixture
+def knowledge_gateway(monkeypatch):
+    calls = []
+    monkeypatch.setenv("KNOWLEDGE_PATH", "mcp_v1")
+
+    def handle(req):
+        calls.append(req)
+        if req.url.path.endswith("/tools"):
+            return httpx.Response(200, json={"v": 1, "revision": "test", "tools": [
+                {"full_name": name, "name": name.removeprefix(km.PREFIX), "description": "fixture",
+                 "input_schema": {"type": "object", "properties": {
+                     "keyword": {"type": "string"}, "query_text": {"type": "string"},
+                     "target_pos": {"type": "integer", "minimum": 0, "maximum": 199}},
+                                  "additionalProperties": False}}
+                for name in sorted(km.NAMES)
+            ]})
+        if req.url.path.endswith("/grants"):
+            assert req.headers["authorization"] == "Bearer user-test"
+            return httpx.Response(201, json={"v": 1, "grant": "private-grant"})
+        assert "authorization" not in req.headers and req.headers["X-Folio-Knowledge-Grant"] == "private-grant"
+        body = json.loads(req.content)
+        if body["arguments"].get("target_pos", 0) > 0 or body["arguments"].get("query_text") == "revoked":
+            return httpx.Response(403, json={"error": {"code": "SCOPE_DENIED"}})
+        if body["arguments"].get("query_text") == "quota" or sum(r.url.path.endswith("/call") for r in calls) > 12:
+            return httpx.Response(429, json={"v": 1, "turn_id": body["turn_id"], "call_id": body["call_id"],
+                                              "error": {"code": "BUDGET_EXHAUSTED"}})
+        tool = body["tool"].removeprefix(km.PREFIX)
+        catalog = tool in km.CATALOG
+        source = dict(key="s1", file_name="demo.pdf", knowledge_base_id="team", file_id="f-a",
+                      chunk_id="catalog:file:f-a" if catalog else "ck-a", document_id="doc",
+                      source_type="file_metadata" if catalog else "chunk", preview="事实", score=1)
+        item = dict(source_keys=["s1"], file_name="demo.pdf", file_size=42, folder_path="/", status_label="uploaded",
+                    summary="PRIVATE_SUMMARY")
+        return httpx.Response(200, json=dict(v=1, turn_id=body["turn_id"], call_id=body["call_id"], tool=tool,
+                                            kind="catalog" if catalog else "content", sources=[source], coverage=[0],
+                                            data={"items": [item]}, status="ok", truncated=False))
+
+    monkeypatch.setattr(km, "client", lambda role, timeout: httpx.AsyncClient(
+        base_url="http://fixture", transport=httpx.MockTransport(handle)))
+    return calls
+
+
+def _search_batch(*queries):
+    calls = [_call_delta(i, call_id=f"call-{q}", name=km.PREFIX + "search_knowledge_base",
+                         arguments=json.dumps({"query_text": q, "target_pos": 14 if q == "invalid" else 0}))
+             for i, q in enumerate(queries)]
+    return [_chunk({"role": "assistant", "tool_calls": calls}), _chunk({}, finish="tool_calls")]
+
+
+@pytest.mark.parametrize("case", ["position", "parallel", "serial"])
+async def test_mcp_complex_query_finishes_with_current_evidence(env, monkeypatch, knowledge_gateway, case):
+    """AC-AGT-002: bad positions and parallel oversubscription must not poison a valid root."""
+    if case == "position":
+        turns = [_search_batch("first"), _search_batch("valid", "invalid")]
+        expected_calls = 2
+    elif case == "parallel":
+        turns = [_search_batch(*[str(i) for i in range(start, start + size)])
+                 for start, size in [(0, 4), (4, 4), (8, 3), (11, 3)]]
+        expected_calls = 12
+    else:
+        turns = [_search_batch(str(i)) for i in range(agent_loop.MAX_TURNS - 1)]
+        expected_calls = agent_loop.MAX_TURNS - 1
+    answer = "已核对模型对比数据[c1]，其余指标暂无法确认。"
+    gateway = _FakeGateway(*turns, _text_turn(answer))
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="[@测试知识库](kb://team) 比较参数和推理速度", auth_token="user-test")
+        await wait_until(lambda: env.persisted_turns, timeout=6)
+        record = env.persisted_turns[0][1]
+        calls = [json.loads(r.content) for r in knowledge_gateway if r.url.path.endswith("/call")]
+        assert len(calls) == expected_calls
+        assert all(c["arguments"]["target_pos"] == 0 for c in calls)
+        assert record.assistant_content == answer and record.citations[0]["alias"] == "c1"
+        schema = next(t["function"]["parameters"] for t in gateway.requests[0]["tools"]
+                      if t["function"]["name"] == km.PREFIX + "search_knowledge_base")
+        assert schema["properties"]["target_pos"]["maximum"] == 0
+        if case == "position":
+            assert "INVALID_ARGUMENT" in record.tool_calls[-1]["result_brief"]
+        else:
+            assert not gateway.requests[-1].get("tools")
+        if case == "parallel":
+            results = [m["content"] for m in gateway.requests[-1]["messages"] if m["role"] == "tool"]
+            assert sum(r == km.FINISH for r in results) == 2
+            assert [json.loads(r)["remaining_calls"] for r in results if r.startswith("{")] == (
+                [8] * 4 + [4] * 4 + [1] * 3 + [0]
+            )
+        assert not any(f["type"] == "subagent.started" for f in frames)
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize(("query", "reason"), [("revoked", "权限"), ("quota", "预算")])
+async def test_mcp_server_rejection_after_valid_evidence(env, monkeypatch, knowledge_gateway, query, reason):
+    """Only proactive local throttling allows synthesis. A server refusal remains terminal."""
+    gateway = _FakeGateway(_search_batch("first"), _search_batch(query), _text_turn("DRAFT_FACT[c1]"))
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 分析", auth_token="user-test")
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert reason in record.assistant_content and not record.citations
+        assert "DRAFT_FACT" not in str(frames) + str(record) + str(rt.session.history)
+        assert not gateway.requests[-1].get("tools")
+        assert sum(r.url.path.endswith("/call") for r in knowledge_gateway) == 2
+    finally:
+        await rt.shutdown()
+
+
+async def test_mcp_target_schema_and_repeated_evidence(knowledge_gateway):
+    deps = agent_loop.ToolDeps(auth_token="user-test")
+    session = SessionState(session_id="s1")
+    for query, count in [("question", 0), ("[@A](kb://team) [@B](kb://team) [@C](kb://team)", 3)]:
+        root = km.KnowledgeRoot(deps, session, query)
+        tools = await root.tools()
+        fields = tools[0].params_json_schema["properties"]
+        if count:
+            assert fields["target_pos"]["maximum"] == 2
+        else:
+            assert "target_pos" not in fields
+        assert "INVALID_ARGUMENT" in await root.invoke(tools[0].name, json.dumps({"target_pos": count}), "bad")
+        assert not root.failure and not root.grant and root.remaining_calls == 12
+
+    def hit(preview):
+        source = dict(key="s1", knowledge_base_id="team", file_id="f", document_id="d", chunk_id="chunk",
+                      source_type="chunk", file_name="demo.pdf")
+        body = dict(tool="grep_chunks", kind="content", status="partial", truncated=True, coverage=[0],
+                    sources=[source], data={"hits": [dict(preview=preview, source_keys=["s1"])]})
+        return json.loads(root.project(body))["data"]["hits"][0]
+
+    first, repeat, other = hit("same evidence"), hit("same evidence"), hit("different window")
+    assert first["cite"] == repeat["cite"] == other["cite"]
+    assert first["preview"] == "same evidence" and other["preview"] == "different window"
+    assert "preview" not in repeat and repeat["repeated"] is True
+
+
+@pytest.mark.parametrize("strict", [True, False])
+async def test_mcp_catalog_without_child(env, knowledge_gateway, strict):
+    """AC-AGT-001/005: first-party tool, registered metadata, no child or leaked payload."""
+    rt, frames, _ = make_runtime(env)
+    args = {"keyword": "demo"}
+    _QueueScriptedRunner.reset([("", [("list", km.PREFIX + "list_documents", json.dumps(args))]), ("demo.pdf", [])])
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 文件", auth_token="user-test",
+                                 knowledge_scope=KnowledgeScope(mode="auto", strict=strict))
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert "demo.pdf" in record.assistant_content
+        assert record.citations[0]["source_type"] == "file_metadata"
+        assert len(knowledge_gateway) == 3 and not rt.bg_manager.has_running()
+        assert not any(frame["type"] == "subagent.started" for frame in frames)
+        assert "private-grant" not in str(record) + str(frames)
+        completed, = [frame["data"] for frame in frames if frame["type"] == "tool_call.completed"]
+        replay = ToolCallEntry(**record.tool_calls[0])
+        assert json.loads(completed["args"]) == replay.arguments == ({} if strict else args)
+        assert completed["result_brief"] == replay.result_brief
+        assert "PRIVATE_SUMMARY" not in replay.result_brief and "source_keys" not in replay.result_brief
+        if strict:
+            assert "demo.pdf" not in replay.result_brief
+        else:
+            item = json.loads(replay.result_brief)["data"]["items"][0]
+            assert (item["file_name"], item["file_size"], item["status_label"]) == ("demo.pdf", 42, "uploaded")
+        assert "PRIVATE_SUMMARY" not in str(rt.session.history)
+    finally:
+        await rt.shutdown()
+
+
+def test_mcp_trace_shows_hit_locations_not_evidence():
+    source = dict(alias="c3", file_name="demo.pdf", page_index=0, preview="PRIVATE_BODY", chunk_id="PRIVATE_ID")
+    hit = dict(cite="[c3]", file="f1", chunk="k3", preview="PRIVATE_BODY", score=0.75, text="PRIVATE_BODY")
+    result = dict(status="partial", truncated=True, data={"hits": [hit] * 30, "limit_reached": True})
+    brief = km.trace_result(json.dumps(result), [source])
+    assert "PRIVATE" not in brief
+    data = json.loads(brief)["data"]
+    assert data["hit_count"] == 30 and data["limit_reached"] is True
+    assert data["hits"][0]["file_name"] == "demo.pdf" and data["hits"][0]["page"] == 1
+    assert data["hits"][0]["score"] == 0.75 and data["omitted_items"] == 30 - len(data["hits"]) > 0
+    assert "PRIVATE" not in km.trace_result("PRIVATE_EXCEPTION", [])
+
+
+@pytest.mark.parametrize("failure", ["GATEWAY_UNAVAILABLE", "FORBIDDEN", "AKS_UNAVAILABLE"])
+async def test_mcp_fallback_terminal_state(env, monkeypatch, knowledge_gateway, failure):
+    """AC-AGT-004: only a gateway outage permits a single same-root delegation."""
+    async def failed_discovery(root):
+        root.fail(failure)
+        return []
+
+    tasks = []
+
+    async def delegated(client, root, question, call_id, on_event):
+        tasks.append((root.id, root.payload["targets"]))
+        return AksTurnResult(answer="已核对[c1]", coverage=[0], citations=[
+            dict(cite("c1", "doc.pdf"), knowledge_base_id="team", file_id="copy", document_id="d")
+        ])
+
+    monkeypatch.setattr(km.KnowledgeRoot, "tools", failed_discovery)
+    monkeypatch.setattr(AksChatTurnClient, "task", delegated)
+    rt, frames, _ = make_runtime(env)
+    calls = [(k, "ask_knowledge_agent", '{"question":"核对"}') for k in ("k1", "k2")]
+    _QueueScriptedRunner.reset([("", calls), ("未经验证", [])], [("已核对[c1]", [])])
+    allowed = failure == "GATEWAY_UNAVAILABLE"
+    try:
+        await rt.start_user_turn(message="[@文件](kb://team/file/copy) 核对", auth_token="user-test")
+        await wait_until(lambda: len(env.persisted_turns) == 1 + int(allowed))
+        first = env.persisted_turns[0][1]
+        assert "未经验证" not in str(frames) + str(first)
+        if failure == "FORBIDDEN":
+            assert "权限" in first.assistant_content
+        assert len(tasks) == int(allowed)
+        if allowed:
+            assert tasks == [(first.root_turn_id, [{"pos": 0, "kb_id": "team", "kind": "file", "id": "copy"}])]
+            assert env.persisted_turns[1][1].assistant_content == "已核对[c1]"
+        done = [f["data"]["id"] for f in frames if f["type"] == "subagent.done"]
+        assert sorted(done) == ["k1", "k2"]
+        assert first.tool_calls[-1]["subagent"]["status"] == "rejected"
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("role", ["AKS", "SKILL"])
+async def test_mcp_private_endpoint(monkeypatch, role):
+    """AC-E2E-005: private TLS endpoints are independent of ordinary service URLs."""
+    monkeypatch.setattr(km, "get_env_manager", lambda: SimpleNamespace(
+        get_aks_base_url=lambda: "http://aks:8000",
+        get_skill_service_url=lambda: "http://skill:8001",
+    ))
+    monkeypatch.setenv(f"KNOWLEDGE_AGENT_{role}_TOKEN", "test")
+    monkeypatch.setenv(f"KNOWLEDGE_{role}_URL", "https://knowledge-tls/")
+    async with km.client(role, 3) as client:
+        path = km.BASE + ("/grants" if role == "AKS" else "/tools")
+        assert client.build_request("GET", path).url == httpx.URL("https://knowledge-tls" + path)
+    monkeypatch.delenv(f"KNOWLEDGE_{role}_URL")
+    with pytest.raises(ValueError, match="require TLS"):
+        km.client(role, 3)
+
+
+async def test_mcp_root_allowlist(monkeypatch):
+    """AC-E2E-005: rollout is opt-in and bound to the authenticated session."""
+    monkeypatch.setenv("KNOWLEDGE_PATH", "mcp_v1")
+    monkeypatch.setenv("KNOWLEDGE_USER_ALLOWLIST", "me, test")
+    monkeypatch.setenv("KNOWLEDGE_SESSION_ALLOWLIST", "s1")
+    assert km.enabled("test", "s1")
+    assert not km.enabled("other", "s1")
+    assert not km.enabled("test", "s2")
+    monkeypatch.setenv("KNOWLEDGE_PATH", "legacy")
+    assert not km.enabled("test", "s1")
+
+
+@pytest.mark.parametrize("delegated", [True, False])
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+async def test_mcp_strict_audit(env, monkeypatch, knowledge_gateway, verdict, delegated):
+    """AC-AGT-003: independent approval gates the WS and history."""
+    rt, frames, _ = make_runtime(env)
+    async def task(client, root, question, call_id, on_event):
+        return AksTurnResult(answer="CHILD_PRIVATE[c1]", coverage=[0], citations=[
+            dict(cite("c1", "doc.pdf"), knowledge_base_id="team", preview="事实", file_id="f", document_id="d")
+        ])
+
+    monkeypatch.setattr(AksChatTurnClient, "task", task)
+    call = ("search", "ask_knowledge_agent", '{"question":"PRIVATE_ARGUMENT"}') if delegated else (
+        "search", km.PREFIX + "search_knowledge_base", "{}")
+    _QueueScriptedRunner.reset([("", [call]),
+                                ("DRAFT_FACT[c1]", [])])
+    reviewed = []
+
+    async def review(agent, packet, context, max_turns):
+        reviewed.append((agent.tools, context.auth_token, context.session_id))
+        assert "DRAFT_FACT" not in str(frames)
+        return SimpleNamespace(final_output=verdict)
+
+    monkeypatch.setattr(_QueueScriptedRunner, "run", staticmethod(review), raising=False)
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 训练", auth_token="user-test",
+                                 knowledge_scope=KnowledgeScope(mode="auto", strict=True))
+        await wait_until(lambda: env.persisted_turns)
+        assert reviewed == [([], "", "")]
+        for value in (frames, env.persisted_turns, rt.session.history):
+            assert ("DRAFT_FACT" in str(value)) == (verdict == "PASS")
+            assert "CHILD_PRIVATE" not in str(value) and "PRIVATE_ARGUMENT" not in str(value)
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+async def test_mcp_no_evidence_never_publishes_draft(env, knowledge_gateway, strict):
+    """AC-AGT-002/003: no historical or unverified answer via WS or replay."""
+    rt, frames, _ = make_runtime(env)
+    _QueueScriptedRunner.reset([("DRAFT_FACT[c1]", [])])
+    try:
+        await rt.start_user_turn(message="[@A](kb://team) 内容", knowledge_scope=KnowledgeScope(mode="auto", strict=strict))
+        await wait_until(lambda: env.persisted_turns)
+        assert "DRAFT_FACT" not in str(frames) + str(env.persisted_turns) + str(rt.session.history)
+        assert "不足" in env.persisted_turns[0][1].assistant_content
+        assert len(knowledge_gateway) == 1 and knowledge_gateway[0].url.path.endswith("/tools")
+    finally:
+        await rt.shutdown()
+
+
 async def test_inline_knowledge_position_and_snapshot(env):
     """AC-P2-01/02/03: original interleaving, not an appended list or a model-selected scope."""
     raw = r"根据 [@A\[1\]](kb://team/file/a) 检查 [@B](kb://public/folder/b)，再对照 [@C](kb://team/file/a)"
@@ -666,6 +982,44 @@ async def test_evidence_only(env, answer, monkeypatch):
             assert text == answer
         else:
             assert answer not in text and "资料不足" in text
+    finally:
+        await rt.shutdown()
+
+
+async def test_catalog_answer_bypasses_evidence_rewriter_in_strict_mode(env, monkeypatch):
+    """Deterministic metadata answers are already grounded; do not spend a reviewer LLM turn."""
+    scope = KnowledgeScope(mode="selected", knowledge_base_ids=("team",), strict=True)
+    answer = "当前范围内共有 1 个文件条目：\n1. a.pdf（.pdf，状态 chunked）"
+    citation = {
+        "alias": "c1",
+        "file_id": "file-a",
+        "file_name": "a.pdf",
+        "knowledge_base_id": "team",
+        "chunk_id": "catalog:file:file-a",
+        "source_type": "file_metadata",
+    }
+
+    def aks(_req):
+        return httpx.Response(200, text=sse(("result", {
+            "answer": answer,
+            "answer_kind": "catalog",
+            "citations": [citation],
+            "stats": {"rounds": 0, "tool_calls": 0, "time_ms": 8.0},
+        })))
+
+    async def forbidden_review(*_args, **_kwargs):
+        raise AssertionError("catalog metadata answers must not invoke the evidence reviewer")
+
+    monkeypatch.setattr(_QueueScriptedRunner, "run", staticmethod(forbidden_review), raising=False)
+    env.aks_handlers = [aks]
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="有什么文档？", knowledge_scope=scope)
+        await wait_until(lambda: len(env.persisted_turns) == 1)
+        text = "".join(f["data"]["text"] for f in frames if f["type"] == "content.delta")
+        assert text == answer
+        done = [f["data"] for f in frames if f["type"] == "message.done"][-1]
+        assert [c["source_type"] for c in done.get("citations", [])] == ["file_metadata"]
     finally:
         await rt.shutdown()
 

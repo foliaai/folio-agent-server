@@ -17,11 +17,13 @@
 @Copyright：Copyright(c) 2024-2026. All Rights Reserved
 =================================================="""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 from agents import OpenAIChatCompletionsModel
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from src.client.llm.gateway import (
     get_llm_gateway_full_config,
@@ -34,6 +36,24 @@ from src.client.llm.gateway import (
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 
 _client: Optional[AsyncOpenAI] = None
+http_counts: ContextVar[dict[str, int] | None] = ContextVar("model_http", default=None)
+
+
+@contextmanager
+def measure_http():
+    counts = {"attempts": 0, "retries": 0}
+    token = http_counts.set(counts)
+    try:
+        yield counts
+    finally:
+        http_counts.reset(token)
+
+
+async def _count_attempt(request):
+    counts = http_counts.get()
+    if counts is not None and request.url.path.endswith("/chat/completions"):
+        counts["attempts"] += 1
+        counts["retries"] += int(request.headers.get("x-stainless-retry-count", "0") != "0")
 
 
 def get_openai_client() -> AsyncOpenAI:
@@ -53,6 +73,7 @@ def get_openai_client() -> AsyncOpenAI:
         _client = AsyncOpenAI(
             base_url=f"{base}/v1",
             api_key=key,
+            http_client=DefaultAsyncHttpxClient(event_hooks={"request": [_count_attempt]}),
             timeout=cfg.get("default_timeout", 300.0),
         )
         logger.info(f"model client -> {cfg.get('gateway_type')} gateway @ {base}")

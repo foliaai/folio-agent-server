@@ -211,7 +211,21 @@ async def test_knowledge_call_frames_citations_and_record(wired):
     assert [c["file_name"] for c in sub["citations"]] == ["A合同.pdf", "B合同.pdf"]
     assert [s["kind"] for s in sub["steps"]] == ["note", "tool"]
     assert sub["steps"][1]["status"] == "done" and sub["steps"][1]["items_added"] == 8
-    assert {k: v for k, v in sub["stats"].items() if k != "time_ms"} == {"rounds": 2, "tool_calls": 1, "tokens": 1200}
+    assert {k: sub["stats"][k] for k in ("rounds", "tool_calls", "tokens", "aks_time_ms", "trace_id")} == {
+        "rounds": 2,
+        "tool_calls": 1,
+        "tokens": 1200,
+        "aks_time_ms": 9000.0,
+        "trace_id": "p1",
+    }
+    for key in (
+        "subagent_queue_ms",
+        "aks_client_time_ms",
+        "aks_transport_overhead_ms",
+        "subagent_result_processing_ms",
+        "subagent_dispatch_overhead_ms",
+    ):
+        assert key in sub["stats"], key
 
     (completed,) = of_type(frames, "tool_call.completed")
     assert completed["name"] == "ask_knowledge_agent" and completed["id"] == "p1"
@@ -321,6 +335,10 @@ async def test_parallel_fast_tool_is_not_stretched_to_the_slow_one(wired):
     assert by_id["p1"] < 120, "快的那个不被慢的那个拖长（0 毫秒也是有效值）"
     assert by_id["p2"] >= 140
     assert [tc["time_ms"] for tc in record.tool_calls] == [by_id["p1"], by_id["p2"]]
+    offsets = {d["id"]: d["start_offset_ms"] for d in of_type(frames, "tool_call.completed")}
+    for tc in record.tool_calls:
+        assert ToolCallEntry(**tc).start_offset_ms == offsets[tc["id"]] >= 0
+    assert abs(offsets["p1"] - offsets["p2"]) < by_id["p2"]
     assert done_record(frames, "p1")["stats"]["time_ms"] < 120, "桥记的总耗时与之一致"
 
 

@@ -30,7 +30,7 @@ class ServerFrameType(str, enum.Enum):
     CONTENT_DELTA = "content.delta"          # {"text"}
     TOOL_CALL_STARTED = "tool_call.started"  # {"index"?, "id", "name"}
     TOOL_CALL_ARGS_DELTA = "tool_call.args_delta"  # {"index"?, "id", "text"}
-    TOOL_CALL_COMPLETED = "tool_call.completed"    # {"id", "name", "args", "result_brief", "time_ms"}
+    TOOL_CALL_COMPLETED = "tool_call.completed"    # {"id", "name", "args", "result_brief", "time_ms", "start_offset_ms"?}
     MESSAGE_DONE = "message.done"            # {"message_id"?, "role", "finish_reason", "usage"?, "time_ms", "citations"?}
     TURN_DONE = "turn.done"                  # {"rounds", "tool_calls_count", "time_ms"}
     USAGE = "usage"                          # {"input_tokens", "output_tokens", "total_tokens", "cached_tokens"}

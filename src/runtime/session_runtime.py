@@ -34,6 +34,7 @@ from loguru import logger
 
 from src.runtime.agent_loop import SessionState, TurnRecord, run_turn
 from src.runtime.knowledge_scope import AUTO_SCOPE, KNOWLEDGE_REF, KnowledgeScope
+from src.runtime.model_client import measure_http
 from src.runtime.ws_protocol import ServerFrameType, make_error_frame, make_frame
 from src.service.workspace.file_mentions import strip_file_refs
 from src.skills.mentions import strip_mentions
@@ -89,6 +90,8 @@ async def default_persist_turn(record: TurnRecord) -> None:
                 citations=record.citations or None,
                 trigger="subagent",
                 knowledge_scope=record.knowledge_scope,
+                root_turn_id=record.root_turn_id,
+                knowledge_version=record.knowledge_version,
                 web_sources=record.web_sources,
             )
             first_msg = ""
@@ -100,6 +103,8 @@ async def default_persist_turn(record: TurnRecord) -> None:
                 assistant_items=record.assistant_items,
                 attachments=record.attachments or None,
                 knowledge_scope=record.knowledge_scope,
+                root_turn_id=record.root_turn_id,
+                knowledge_version=record.knowledge_version,
                 web_sources=record.web_sources,
                 assistant_content=record.assistant_content,
                 thinking=record.thinking,
@@ -120,8 +125,9 @@ async def default_persist_turn(record: TurnRecord) -> None:
             model=record.model,
             thinking_level=record.thinking_level,
         )
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"turn 持久化失败: session={record.session_id}, trigger={record.trigger}, err={e}")
+    except Exception:
+        logger.error(f"turn 持久化失败: session={record.session_id}, trigger={record.trigger}")
+        raise
 
 
 async def default_persist_patch(
@@ -293,7 +299,7 @@ class SessionRuntime:
 
         # 用户停掉过自动汇报的结果并入本轮上下文（只作参考，不进展示气泡）
         results_context = ""
-        if self._held_results and not knowledge_scope.strict:
+        if self._held_results and not knowledge_scope.strict and not KNOWLEDGE_REF.search(message):
             results_context = format_results_context(list(self._held_results))
             self._held_results.clear()
         # 把当前仍在跑的任务和刚被手动停止的任务编成尾部注记，只进本轮 LLM 输入；
@@ -312,6 +318,7 @@ class SessionRuntime:
             self._run_turn_task(
                 trigger="user",
                 message=message,
+                turn_token=auth_token,
                 knowledge_scope=knowledge_scope,
                 model=model or None,
                 thinking_level=thinking_level or None,
@@ -377,8 +384,9 @@ class SessionRuntime:
             or not self._inbox
         ):
             return
-        batch = list(self._inbox)
-        self._inbox.clear()
+        root_id = self._inbox[0].root_turn_id
+        batch = [note for note in self._inbox if note.root_turn_id == root_id]
+        self._inbox = [note for note in self._inbox if note.root_turn_id != root_id]
         self._active_wakeup_batch = batch
 
         prompt = format_wakeup_prompt(batch)
@@ -390,7 +398,7 @@ class SessionRuntime:
         subagent_ids = [note.call_id for note in batch]
         # 合并汇报时不能借下一轮或另一个任务的权限范围重新查库。
         scope = batch[0].knowledge_scope
-        if any(note.knowledge_scope != scope or KNOWLEDGE_REF.search(note.question) for note in batch):
+        if root_id or any(note.knowledge_scope != scope or KNOWLEDGE_REF.search(note.question) for note in batch):
             scope = KnowledgeScope(mode="off")
 
         self._active_turn_trigger = "subagent"
@@ -398,6 +406,7 @@ class SessionRuntime:
             self._run_turn_task(
                 trigger="subagent",
                 message=prompt,
+                wakeup_root=root_id,
                 knowledge_scope=scope,
                 model=self.last_model,
                 thinking_level=self.last_thinking_level,
@@ -430,6 +439,8 @@ class SessionRuntime:
         status_note: str = "",
         subagent_ids: Optional[List[str]] = None,
         consumed_cancelled_count: int = 0,
+        turn_token: str = "",
+        wakeup_root: Optional[str] = None,
     ) -> None:
         barrier = TurnPersistBarrier()
         persisting_scheduled = False
@@ -445,28 +456,20 @@ class SessionRuntime:
 
             deps = ToolDeps(
                 user_id=self.user_id,
-                auth_token=self.last_auth_token,
+                auth_token=turn_token if trigger == "user" else self.last_auth_token,
                 agent_id="homepage",
                 knowledge_scope=knowledge_scope,
                 web_sources=seed_web_sources or {},
                 session_id=self.session_id,
             )
-            record = await run_turn(
-                self.broadcast,
-                self.session,
-                message,
-                deps,
-                model=model,
-                thinking_level=thinking_level,
-                attachments=attachments,
-                stubs_block=stubs_block,
-                image_parts=image_parts,
-                bg_manager=self.bg_manager,
-                persist_barrier=barrier,
-                trigger=trigger,
-                seed_citations=seed_citations,
-                status_note=status_note,
-            )
+            with measure_http():
+                record = await run_turn(
+                    self.broadcast, self.session, message, deps,
+                    model=model, thinking_level=thinking_level,
+                    attachments=attachments, stubs_block=stubs_block, image_parts=image_parts,
+                    bg_manager=self.bg_manager, persist_barrier=barrier, trigger=trigger,
+                    seed_citations=seed_citations, wakeup_root=wakeup_root, status_note=status_note,
+                )
             if consumed_cancelled_count > 0:
                 del self._cancelled_notes[:consumed_cancelled_count]
             if trigger == "subagent":
@@ -479,6 +482,8 @@ class SessionRuntime:
                     async with self._persist_lock:
                         await self._persist_turn_fn(record)
                     ok = True
+                except Exception as exc:
+                    logger.warning("会话未落库，跳过子任务回写: {}", type(exc).__name__)
                 finally:
                     barrier.mark(persisted=ok)
 
@@ -505,9 +510,9 @@ class SessionRuntime:
             raise
         except Exception as e:  # noqa: BLE001
             barrier.mark(persisted=False)
-            logger.exception(f"turn crashed: session={self.session_id} trigger={trigger} err={e}")
+            logger.error("turn crashed: session={} trigger={} error={}", self.session_id, trigger, type(e).__name__)
             if not self.closed:
-                await self.broadcast(make_error_frame("chat_stream", f"unhandled: {e}"))
+                await self.broadcast(make_error_frame("chat_stream", "本轮对话未完成，请稍后重试。"))
         finally:
             me = asyncio.current_task()
             if not persisting_scheduled:
