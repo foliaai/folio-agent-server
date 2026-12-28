@@ -26,7 +26,7 @@ from agents import Agent, ModelSettings, RunItemStreamEvent
 from agents.tool_context import ToolContext
 from loguru import logger
 
-from src.runtime.model_client import get_chat_model
+from src.runtime.model_client import get_chat_model, measure_http
 from src.subagent.profile import SubagentProfile
 from src.subagent.runner import TurnContext, make_tool, message_text, run_guarded
 from src.tools.registry import build_homepage_tools
@@ -129,10 +129,12 @@ class LocalRunner:
             tool_call_id=call_id,
             tool_arguments=payload_json,
         )
-        out = await inner.on_invoke_tool(invoke_ctx, payload_json)
+        with measure_http() as counts:
+            out = await inner.on_invoke_tool(invoke_ctx, payload_json)
         text = str(out or "")
         stats: Dict[str, Any] = {"tool_calls": len(child_calls)}
         if detached:
+            stats.update(http_attempts=counts["attempts"], http_retries=counts["retries"])
             total_tokens = int(getattr(getattr(invoke_ctx, "usage", None), "total_tokens", 0) or 0)
             if total_tokens > 0:
                 stats["tokens"] = total_tokens

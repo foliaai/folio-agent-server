@@ -98,6 +98,9 @@ def _build_segments(m) -> list | None:
                 segs.append({"kind": "text", "id": f"msg-{i}", "text": text})
     if final_idx is not None:
         segs[final_idx] = {"kind": "text", "id": segs[final_idx]["id"], "final": True}
+    # Guarded turns retain only the approved message in SDK history.
+    if getattr(m, "knowledge_version", None) == "mcp_v1" and not any(s["kind"] == "tool" for s in segs):
+        segs[:0] = [{"kind": "tool", "id": tc.id, "name": tc.name} for tc in m.tool_calls or []]
     return segs or None
 
 
@@ -109,6 +112,8 @@ def _to_message_item(m) -> dict:
         "role": m.role,
         "trigger": getattr(m, "trigger", None),
         "knowledge_scope": getattr(m, "knowledge_scope", None),
+        "root_turn_id": getattr(m, "root_turn_id", None),
+        "knowledge_version": getattr(m, "knowledge_version", None),
         "web_sources": getattr(m, "web_sources", []),
         "content": m.content or "",
         "thinking": m.thinking,

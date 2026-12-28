@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
+from src.tools.knowledge_mcp import BASE, KnowledgeRoot, client
 from src.subagent.guardrails import SubagentError
 from src.utils.http_env import trust_env
 
@@ -42,9 +43,12 @@ class AksTurnResult:
     """一轮对话的最终结果（来自流末尾的 result 事件）"""
 
     answer: str = ""
+    answer_kind: str = ""
     citations: List[Dict[str, Any]] = field(default_factory=list)
     stats: Dict[str, Any] = field(default_factory=dict)
     usage: Dict[str, int] = field(default_factory=dict)
+    catalog_results: list[dict] = field(default_factory=list)
+    coverage: list[int] = field(default_factory=list)
 
 
 class AksTurnError(SubagentError):
@@ -54,10 +58,14 @@ class AksTurnError(SubagentError):
 class AksTurnFailed(SubagentError):
     """知识系统在处理过程中报错（事件流里的 error 帧）"""
 
-    def __init__(self, phase: str, error: str) -> None:
-        super().__init__(f"知识系统在处理时出错（{phase or '未知阶段'}: {error}）")
+    def __init__(self, phase: str, error: str, *, trace_id: str = "") -> None:
+        hint = f"知识系统在处理时出错（{phase or '未知阶段'}: {error}）"
+        if trace_id:
+            hint += f" [trace_id={trace_id}]"
+        super().__init__(hint)
         self.phase = phase
         self.error = error
+        self.trace_id = trace_id
 
 
 class AksChatTurnClient:
@@ -80,15 +88,42 @@ class AksChatTurnClient:
         self._transport = transport
         self._trust_env = trust_env(self._base)
 
+    async def task(self, root: KnowledgeRoot, question: str, call_id: str, on_event: EventFn):
+        payload = dict(root.payload, task=question, original_query=root.query, call_id=call_id,
+                       prior_refs=[v for k, v in root.refs.items() if k.startswith("k")][:10])
+        headers = {"Authorization": f"Bearer {self._token}"}
+        if root.grant:
+            headers["X-Folio-Knowledge-Grant"] = root.grant
+        async with client("AKS", 120) as http, http.stream(
+            "POST", BASE + "/tasks", json=payload, headers=headers,
+        ) as resp:
+            if resp.status_code != 200:
+                raise AksTurnError("指定资料任务不可用")
+            async for event, data in _iter_sse(resp.aiter_lines()):
+                if event == "error":
+                    raise AksTurnError("指定资料任务未完成")
+                if event == "result":
+                    if (data.get("v"), data.get("turn_id"), data.get("call_id")) != (1, root.id, call_id):
+                        raise AksTurnError("资料任务结果不匹配")
+                    result = _parse_result(data)
+                    result.catalog_results = data.get("catalog_results", [])
+                    result.coverage = data["coverage"]
+                    return result
+                if event == "phase" or not root.payload["scope"].get("strict"):
+                    await on_event(event, data)
+        raise AksTurnError("资料任务未返回结果")
+
     async def stream(
         self, query: str, on_event: EventFn, *, knowledge_base_ids: Tuple[str, ...] = (),
-        inline_knowledge: bool = False, strict: bool = False,
+        inline_knowledge: bool = False, strict: bool = False, trace_id: str = "",
     ) -> AksTurnResult:
         """跑一轮对话。步骤级事件经 on_event 交出去，返回最终结果。
 
         知识系统报错抛 AksTurnFailed；连不上、协议不对抛 AksTurnError。
         """
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        if trace_id:
+            headers["X-Trace-Id"] = trace_id
         payload: Dict[str, Any] = {"query": query}
         if knowledge_base_ids:
             payload["knowledge_base_ids"] = list(knowledge_base_ids)
@@ -114,7 +149,8 @@ class AksChatTurnClient:
                     async for event, data in _iter_sse(resp.aiter_lines()):
                         if event == "error":
                             raise AksTurnFailed(
-                                str(data.get("phase") or ""), str(data.get("error") or "")
+                                str(data.get("phase") or ""), str(data.get("error") or ""),
+                                trace_id=str(data.get("trace_id") or trace_id),
                             )
                         if event == "result":
                             result = _parse_result(data)
@@ -175,14 +211,37 @@ async def _iter_sse(lines: AsyncIterator[str]) -> AsyncIterator[Tuple[str, Dict[
 
 def _parse_result(data: Dict[str, Any]) -> AksTurnResult:
     citations = [c for c in (data.get("citations") or []) if isinstance(c, dict)]
-    stats = _numbers(data.get("stats"))
+    stats = _stats(data.get("stats"))
     usage = {key: int(value) for key, value in _numbers(data.get("usage")).items()}
     return AksTurnResult(
         answer=str(data.get("answer") or ""),
+        answer_kind=str(data.get("answer_kind") or ""),
         citations=citations,
         stats=stats,
         usage=usage,
     )
+
+
+def _stats(raw: Any) -> Dict[str, Any]:
+    """保留结果统计里的数值、短字符串与一层数值字典。
+
+    早期版本只有 rounds/tool_calls/time_ms 三个数字；现在的耗时拆解包含
+    budget_stop_reason / trace_id 等字符串，检索阶段统计也可能是小字典。
+    这里只做传输保真，不把未知字段扩展成协议对象。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key, value in raw.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[str(key)] = value
+        elif isinstance(value, str) and value:
+            out[str(key)] = value
+        elif isinstance(value, dict):
+            nested = _numbers(value)
+            if nested:
+                out[str(key)] = nested
+    return out
 
 
 def _numbers(raw: Any) -> Dict[str, Any]:

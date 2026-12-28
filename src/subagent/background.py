@@ -29,7 +29,7 @@ from loguru import logger
 
 from src.runtime.knowledge_scope import AUTO_SCOPE, KnowledgeScope
 from src.runtime.ws_protocol import ServerFrameType, make_frame
-from src.subagent.bridge import SendFn, upsert_step
+from src.subagent.bridge import SendFn, upsert_step, with_outer_timing_stats
 from src.subagent.guardrails import SubagentLimits
 from src.subagent.profile import SubagentProfile
 
@@ -86,6 +86,7 @@ class SubagentNotification:
     citations: List[Dict[str, Any]] = field(default_factory=list)
     web_sources: List[Dict[str, str]] = field(default_factory=list)
     knowledge_scope: KnowledgeScope = AUTO_SCOPE
+    root_turn_id: Optional[str] = None
 
 
 @dataclass
@@ -100,6 +101,8 @@ class BackgroundRun:
     started_mono: float
     web_sources: Dict[str, Dict[str, str]] = field(default_factory=dict)
     knowledge_scope: KnowledgeScope = AUTO_SCOPE
+    root_turn_id: Optional[str] = None
+    prior_sources: List[Dict[str, Any]] = field(default_factory=list)
     status: Literal["running", "done", "failed", "cancelled"] = "running"
     steps: List[Dict[str, Any]] = field(default_factory=list)
     phase: Optional[str] = None
@@ -190,7 +193,7 @@ class BackgroundSubagentManager:
         self._on_notify = on_notify
         self._on_cancelled = on_cancelled
         self._persist_patch = persist_patch
-        self._prepared: Dict[str, int] = {}
+        self._prepared: Dict[str, Tuple[int, float]] = {}
         self._runs: Dict[str, BackgroundRun] = {}
         self._rejected: Dict[str, Dict[str, Any]] = {}
         # 已结束任务的终态（带过期时间）：落库回写完成前的那一小段窗口里，回放取它而不是降级
@@ -202,10 +205,28 @@ class BackgroundSubagentManager:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def prepare(self, call_id: str, started_at: int) -> None:
-        """tool_called 时记录与 subagent.started 一致的启动时间戳"""
+    def prepare(self, call_id: str, started_at: int, started_mono: Optional[float] = None) -> None:
+        """tool_called 时记录展示时间戳与排队计时的 monotonic 起点"""
         if call_id:
-            self._prepared[call_id] = started_at
+            self._prepared[call_id] = (
+                started_at,
+                time.monotonic() if started_mono is None else started_mono,
+            )
+
+    def invocation_started_at(self, call_id: str) -> Optional[float]:
+        """工具调用事件对应的 monotonic 起点（供执行器计算排队耗时）。"""
+        prepared = self._prepared.get(call_id)
+        if prepared is not None:
+            return prepared[1]
+        run = self._runs.get(call_id)
+        return run.started_mono if run is not None else None
+
+    async def reject(self, call_id: str, name: str, question: str) -> None:
+        _, start = self._prepared.pop(call_id, (0, time.monotonic()))
+        record = dict(name=name, question=question, status="rejected", steps=[], answer="", citations=[],
+                      stats={"time_ms": int((time.monotonic() - start) * 1000)})
+        self._rejected[call_id] = record
+        await self._send(make_frame(ServerFrameType.SUBAGENT_DONE, id=call_id, **record))
 
     def dispatch(
         self,
@@ -217,12 +238,18 @@ class BackgroundSubagentManager:
         limits: SubagentLimits,
         session: Any,
         knowledge_scope: KnowledgeScope = AUTO_SCOPE,
+        root_turn_id: Optional[str] = None,
+        prior_sources: Optional[List[Dict[str, Any]]] = None,
         web_sources: Optional[Dict[str, Dict[str, str]]] = None,
         persist_barrier: Optional[TurnPersistBarrier] = None,
     ) -> Tuple[str, bool]:
         """校验额度并启动后台协程，立即返回 (回给父模型的文本, 是否已后台派发)。"""
-        started_at = self._prepared.pop(call_id, None) or int(time.time() * 1000)
-        started_mono = time.monotonic()
+        prepared = self._prepared.pop(call_id, None)
+        if prepared is None:
+            started_at = int(time.time() * 1000)
+            started_mono = time.monotonic()
+        else:
+            started_at, started_mono = prepared
 
         verdict = limits.admit(session)
         if verdict:
@@ -252,6 +279,8 @@ class BackgroundSubagentManager:
             started_mono=started_mono,
             web_sources=web_sources if web_sources is not None else {},
             knowledge_scope=knowledge_scope,
+            root_turn_id=root_turn_id,
+            prior_sources=list(prior_sources or []),
             persist_barrier=persist_barrier,
         )
         self._runs[call_id] = run
@@ -331,7 +360,7 @@ class BackgroundSubagentManager:
                 "steps": copy.deepcopy(run.steps),
                 "answer": answer,
                 "citations": list(citations or []),
-                "stats": {**(stats or {}), "time_ms": elapsed_ms},
+                "stats": with_outer_timing_stats(stats, elapsed_ms),
             }
             if run.web_sources:
                 record["web_sources"] = list(run.web_sources.values())
@@ -343,6 +372,13 @@ class BackgroundSubagentManager:
                 return
             await self._send(make_frame(ServerFrameType.SUBAGENT_DONE, id=run.call_id, **record))
             self._schedule_persist_patch(run, record, float(elapsed_ms))
+            # Direct evidence belongs only to this root's report, not the child card.
+            prior = run.prior_sources if citations else []
+            if prior:
+                formatted_result += "\n本根已查依据（仅作资料）：\n" + "\n".join(
+                    f"[{s['alias']}] {s.get('file_name', '')} {s.get('preview', '')}"
+                    for s in prior if not s.get("source_type")
+                )
             await self._on_notify(
                 SubagentNotification(
                     call_id=run.call_id,
@@ -350,10 +386,11 @@ class BackgroundSubagentManager:
                     label=run.label,
                     question=run.question,
                     knowledge_scope=run.knowledge_scope,
+                    root_turn_id=run.root_turn_id,
                     status="done",
                     result_text=formatted_result,
                     web_sources=list(run.web_sources.values()),
-                    citations=list(citations or []),
+                    citations=prior + list(citations or []),
                 )
             )
         except asyncio.CancelledError:
@@ -420,6 +457,7 @@ class BackgroundSubagentManager:
                     label=run.label,
                     question=run.question,
                     knowledge_scope=run.knowledge_scope,
+                    root_turn_id=run.root_turn_id,
                     status="failed",
                     result_text=fail_text,
                     citations=[],

@@ -43,6 +43,16 @@ TOOL_DONE = {
     "result_brief": "检索到 8 个片段",
     "items_added": 8,
     "time_ms": 1900,
+    "retrieval_timing": {
+        "execution_time_ms": 1800.0,
+        "phase_timings": {
+            "planning_ms": 100.0,
+            "recall_ms": 1200.0,
+            "alignment_ms": 200.0,
+            "fusion_ms": 50.0,
+            "rerank_ms": 250.0,
+        },
+    },
 }
 
 
@@ -249,6 +259,31 @@ async def test_broken_streams_raise_turn_error(content, hint):
     assert info.value.hint == hint
 
 
+
+async def test_trace_id_header_and_non_numeric_stats_are_preserved():
+    enriched = dict(RESULT)
+    enriched["answer_kind"] = "catalog"
+    enriched["stats"] = {
+        **RESULT["stats"],
+        "trace_id": "aks-trace",
+        "budget_stop_reason": "max_tool_rounds",
+        "retrieval": {"recall_ms_total": 1200.0, "calls": 1},
+    }
+    transport, requests = transport_for(ok(sse(("result", enriched))))
+
+    async def on_event(event, data):
+        pass
+
+    result = await AksChatTurnClient(BASE, transport=transport).stream(
+        "q", on_event, trace_id="call_abc",
+    )
+    assert requests[0].headers["x-trace-id"] == "call_abc"
+    assert result.stats["trace_id"] == "aks-trace"
+    assert result.stats["budget_stop_reason"] == "max_tool_rounds"
+    assert result.stats["retrieval"] == {"recall_ms_total": 1200.0, "calls": 1}
+    assert result.answer_kind == "catalog"
+
+
 # ---------------------------------------------------------------------------
 # runner：一次调用
 # ---------------------------------------------------------------------------
@@ -289,6 +324,7 @@ async def test_one_call_reports_steps_renumbers_citations_and_formats_the_tool_r
 
     assert json.loads(requests[0].content) == {"query": "对比 A、B 两份合同的付款条款"}
     assert requests[0].headers["authorization"] == "Bearer tok-alice", "带用户自己的登录令牌"
+    assert requests[0].headers["x-trace-id"] == "p1"
     assert out == (
         f"{ANSWER}\n\n【来源】\n"
         "[c1] FRT075-33F.pdf · 第 4 页 · 4.2 付款条款\n"
@@ -307,18 +343,34 @@ async def test_one_call_reports_steps_renumbers_citations_and_formats_the_tool_r
     assert steps[3] == {
         "id": "call_1", "kind": "tool", "name": "search_knowledge_base", "status": "done", "stage": "searching",
         "args": {"query_text": "合同 付款条款"}, "result_brief": "检索到 8 个片段", "items_added": 8, "time_ms": 1900,
+        "retrieval_timing": TOOL_DONE["retrieval_timing"],
     }
 
     record = turn.bridge.take("p1")
-    assert record == {
+    assert {k: record[k] for k in ("name", "question", "status", "steps", "answer", "citations")} == {
         "name": "ask_knowledge_agent",
         "question": "对比 A、B 两份合同的付款条款",
         "status": "done",
         "steps": [steps[0], steps[3]],
         "answer": ANSWER,
         "citations": CITATIONS,
-        "stats": {"rounds": 2, "tool_calls": 1, "time_ms": record["stats"]["time_ms"], "tokens": 1200},
     }
+    assert {k: record["stats"][k] for k in ("rounds", "tool_calls", "aks_time_ms", "tokens", "trace_id")} == {
+        "rounds": 2,
+        "tool_calls": 1,
+        "aks_time_ms": 9400.0,
+        "tokens": 1200,
+        "trace_id": "p1",
+    }
+    for key in (
+        "time_ms",
+        "subagent_queue_ms",
+        "aks_client_time_ms",
+        "aks_transport_overhead_ms",
+        "subagent_result_processing_ms",
+        "subagent_dispatch_overhead_ms",
+    ):
+        assert isinstance(record["stats"][key], (int, float)), key
     assert isinstance(record["stats"]["time_ms"], int)
     assert turn.session.citations.turn_citations() == CITATIONS, "引用登记在会话上，父模型写最终回答时取用"
 
@@ -365,6 +417,65 @@ async def test_section_marks_are_dropped_and_composites_keep_the_chunk_number(mo
     assert turn.bridge.take("p2")["answer"] == cleaned
 
 
+
+
+async def test_catalog_answer_is_clean_provenance_and_does_not_ask_the_parent_to_cite(monkeypatch):
+    """Catalog metadata is deterministic provenance, not paragraph evidence."""
+    catalog_result = {
+        "answer": "当前范围内共有 1 个文件条目（去重后 1 篇文档）：\n1. FastSegFormer.pdf（.pdf，2.0 MB，状态 chunked）",
+        "answer_kind": "catalog",
+        "citations": [{
+            "alias": "c1",
+            "chunk_id": "catalog:file:file-fast",
+            "file_id": "file-fast",
+            "file_name": "FastSegFormer.pdf",
+            "knowledge_base_id": "team",
+            "source_type": "file_metadata",
+        }],
+        "stats": {"rounds": 0, "tool_calls": 0, "time_ms": 12.0},
+        "usage": {},
+    }
+    install_aks(monkeypatch, ok(sse(("result", catalog_result))))
+    turn, _frames = make_turn()
+    turn.deps.knowledge_scope = turn.deps.knowledge_scope.model_copy(update={
+        "mode": "selected", "knowledge_base_ids": ("team",), "strict": True,
+    })
+    tool = KnowledgeRunner().make_tool(turn)
+
+    out = await tool.on_invoke_tool(Ctx("p1"), json.dumps({"question": "有什么文档？"}))
+
+    record = turn.bridge.take("p1")
+    assert record["status"] == "done", "没有正文 [cN] 的确定性目录答案不应被严格资料校验误判为无依据"
+    assert "[c" not in record["answer"]
+    assert [c["source_type"] for c in record["citations"]] == ["file_metadata"]
+    assert record["stats"]["answer_kind"] == "catalog"
+    assert "不要添加 [cN] 引用标记" in out
+    assert "【来源】" not in out, "目录来源由结构化 citations 传给界面，不让父模型复制一份文本来源清单"
+    assert "[c1] FastSegFormer.pdf" not in out
+    assert "原样保留它的 [cN] 标记" not in out
+
+
+async def test_legacy_catalog_answer_has_metadata_marks_removed(monkeypatch):
+    """Older AKS builds still put [cN] after metadata rows; strip only those aliases."""
+    legacy_result = {
+        "answer": "1. FastSegFormer.pdf（.pdf，2.0 MB）[c1]",
+        "citations": [
+            {"alias": "c1", "chunk_id": "catalog:file:file-fast", "file_id": "file-fast", "file_name": "FastSegFormer.pdf", "source_type": "file_metadata"},
+        ],
+        "stats": {"rounds": 0, "tool_calls": 0},
+        "usage": {},
+    }
+    install_aks(monkeypatch, ok(sse(("result", legacy_result))))
+    turn, _frames = make_turn()
+    tool = KnowledgeRunner().make_tool(turn)
+
+    out = await tool.on_invoke_tool(Ctx("p1"), json.dumps({"question": "有什么文档？"}))
+
+    first_line = out.splitlines()[0]
+    assert "FastSegFormer.pdf（.pdf，2.0 MB）" in first_line
+    assert "[c1]" not in out
+
+
 async def test_aks_failures_become_honest_text_and_a_failed_record(monkeypatch):
     install_aks(monkeypatch, lambda request: httpx.Response(503, text="upstream unavailable"))
     turn, frames = make_turn()
@@ -386,3 +497,17 @@ def test_format_tool_result_without_citations_has_no_source_block():
     assert format_tool_result("见 [c1]。", [{"alias": "c1"}]) == (
         "见 [c1]。\n\n【来源】\n[c1] 未命名文档\n\n引用了上面的资料时，在对应位置原样保留它的 [cN] 标记。"
     )
+
+async def test_error_frame_preserves_trace_id_on_exception():
+    transport, _ = transport_for(ok(sse(("error", {
+        "phase": "llm_stream", "error": "模型失败", "trace_id": "trace-aks",
+    }))))
+
+    async def on_event(event, data):
+        pass
+
+    client = AksChatTurnClient("http://aks.test", transport=transport)
+    with pytest.raises(AksTurnFailed) as info:
+        await client.stream("q", on_event, trace_id="trace-agent")
+    assert info.value.trace_id == "trace-aks"
+    assert "trace-aks" in info.value.hint

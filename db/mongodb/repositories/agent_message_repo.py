@@ -91,6 +91,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         finish_reason: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
         knowledge_scope: Optional[Dict[str, Any]] = None,
+        root_turn_id: Optional[str] = None,
+        knowledge_version: Optional[str] = None,
         web_sources: Optional[List[Dict[str, str]]] = None,
         citations: Optional[List[Dict[str, Any]]] = None,
     ) -> int:
@@ -119,6 +121,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
                     user_id=user_id,
                     role="assistant",
                     knowledge_scope=knowledge_scope,
+                    root_turn_id=root_turn_id,
+                    knowledge_version=knowledge_version,
                     web_sources=web_sources or [],
                     content=assistant_content,
                     thinking=thinking,
@@ -153,6 +157,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
         citations: Optional[List[Dict[str, Any]]] = None,
         trigger: str = "subagent",
         knowledge_scope: Optional[Dict[str, Any]] = None,
+        root_turn_id: Optional[str] = None,
+        knowledge_version: Optional[str] = None,
         web_sources: Optional[List[Dict[str, str]]] = None,
     ) -> int:
         """
@@ -168,6 +174,8 @@ class AgentMessageRepository(BaseRepository[AgentMessage]):
                 user_id=user_id,
                 role="assistant",
                 knowledge_scope=knowledge_scope,
+                root_turn_id=root_turn_id,
+                knowledge_version=knowledge_version,
                 web_sources=web_sources or [],
                 trigger=trigger,  # type: ignore[arg-type]
                 content=assistant_content,

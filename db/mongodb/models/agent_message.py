@@ -48,6 +48,10 @@ class SubagentStepEntry(PydanticBaseModel):
     args: Optional[Dict[str, Any]] = Field(None, description="参数")
     result_brief: Optional[str] = Field(None, description="结果摘要")
     items_added: Optional[int] = Field(None, description="带回的段数")
+    skipped: Optional[bool] = Field(None, description="因执行预算或重复调用而未实际执行")
+    retrieval_timing: Optional[Dict[str, Any]] = Field(
+        None, description="正文检索的分阶段耗时与通道向量化耗时"
+    )
     text: Optional[str] = Field(None, description="旁白正文")
 
     model_config = ConfigDict(extra="ignore")
@@ -80,6 +84,7 @@ class ToolCallEntry(PydanticBaseModel):
     arguments: Dict[str, Any] = Field(default_factory=dict, description="参数（已解析）")
     result_brief: Optional[str] = Field(None, description="结果摘要（前几百字）")
     time_ms: Optional[float] = Field(None, description="耗时（毫秒）")
+    start_offset_ms: Optional[int] = Field(None, description="工具实际开始时距本轮开始的毫秒数")
     subagent: Optional[SubagentRecordEntry] = Field(None, description="子 agent 调用的过程记录（普通工具没有）")
 
     model_config = ConfigDict(extra="ignore")
@@ -88,6 +93,11 @@ class ToolCallEntry(PydanticBaseModel):
 class UsageRecord(PydanticBaseModel):
     """本轮 token 用量"""
 
+    model_requests: Optional[int] = None
+    http_attempts: Optional[int] = None
+    http_retries: Optional[int] = None
+    review_requests: Optional[int] = None
+    review_tokens: Optional[int] = None
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
@@ -131,6 +141,8 @@ class AgentMessage(BaseDocument):
 
     # ========== assistant 专属 ==========
     knowledge_scope: Optional[Dict[str, Any]] = None
+    root_turn_id: Optional[str] = None
+    knowledge_version: Optional[str] = None
     web_sources: List[Dict[str, str]] = Field(default_factory=list)
     trigger: Optional[Literal["user", "subagent"]] = Field(
         None, description="触发来源（subagent=后台子任务完成后自动唤醒）"

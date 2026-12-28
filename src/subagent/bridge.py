@@ -40,6 +40,44 @@ class _Run:
     phase: Optional[str] = None
 
 
+def with_outer_timing_stats(
+    stats: Optional[Dict[str, Any]],
+    total_ms: float,
+) -> Dict[str, Any]:
+    """合并外层总墙钟，并推导跨服务耗时拆解中的残余开销。
+
+    执行器先给出 ``subagent_queue_ms`` / ``aks_client_time_ms`` /
+    ``subagent_result_processing_ms`` / ``aks_time_ms``；这里只在记录定型时
+    做纯计算。残余值是估计口径，不伪装成直接测量。
+    """
+    merged: Dict[str, Any] = {**(stats or {}), "time_ms": total_ms}
+    aks_time = merged.get("aks_time_ms")
+    aks_client_time = merged.get("aks_client_time_ms")
+    session_create_time = merged.get("session_create_time_ms")
+    if all(isinstance(v, (int, float)) for v in (aks_time, aks_client_time)):
+        # aks_client_time 是父侧 HTTP/SSE 整段墙钟：服务端在流开始前还要建
+        # 一次性会话。该段耗时已单列；残余只作为认证、网络与流式消费的合并估计。
+        create_ms = (
+            float(session_create_time)
+            if isinstance(session_create_time, (int, float)) and not isinstance(session_create_time, bool)
+            else 0.0
+        )
+        merged["aks_transport_overhead_ms"] = max(
+            0.0, float(aks_client_time) - create_ms - float(aks_time),
+        )
+    queue_ms = merged.get("subagent_queue_ms")
+    result_processing_ms = merged.get("subagent_result_processing_ms")
+    if all(isinstance(v, (int, float)) for v in (queue_ms, aks_client_time, result_processing_ms)):
+        merged["subagent_dispatch_overhead_ms"] = max(
+            0.0,
+            float(total_ms)
+            - float(queue_ms)
+            - float(aks_client_time)
+            - float(result_processing_ms),
+        )
+    return merged
+
+
 def upsert_step(steps: List[Dict[str, Any]], step: Dict[str, Any]) -> Dict[str, Any]:
     """把一条步骤的新增 / 更新并进步骤列表。
 
@@ -70,6 +108,11 @@ class SubagentBridge:
         """父模型发起了调用（tool_called 时由 run_turn 调用）"""
         if call_id:
             self._runs[call_id] = _Run(name=name, question=question, started=time.monotonic())
+
+    def started_at(self, call_id: str) -> Optional[float]:
+        """父模型发起该次调用的 monotonic 时间戳；未知调用返回 None。"""
+        run = self._runs.get(call_id)
+        return run.started if run is not None else None
 
     def ensure(self, call_id: str, profile: SubagentProfile, question: str) -> None:
         """执行器开始跑之前确认记录在（正常在 begin 里已建；这里是兜底）"""
@@ -116,6 +159,8 @@ class SubagentBridge:
         if run is None:
             logger.warning(f"子 agent 调用没有对应的进行中记录: call_id={call_id}")
             run = _Run(name="", question="", started=time.monotonic())
+        total_ms = int((time.monotonic() - run.started) * 1000)
+        merged_stats = with_outer_timing_stats(stats, total_ms)
         record: Dict[str, Any] = {
             "name": run.name,
             "question": run.question,
@@ -123,7 +168,7 @@ class SubagentBridge:
             "steps": list(run.steps),
             "answer": answer,
             "citations": list(citations or []),
-            "stats": {**(stats or {}), "time_ms": int((time.monotonic() - run.started) * 1000)},
+            "stats": merged_stats,
         }
         # 没跑完就结束时，留在"进行中"的步骤一并收尾，界面上不留转圈的行
         if status != "done":

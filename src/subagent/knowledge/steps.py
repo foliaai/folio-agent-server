@@ -45,7 +45,7 @@ def frame_to_step(event: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "status": "running",
         }
     if event == "tool_call.completed":
-        return {
+        step = {
             "id": str(data.get("id") or ""),
             "status": "done",
             "name": str(data.get("name") or "") or None,
@@ -54,6 +54,11 @@ def frame_to_step(event: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "items_added": data.get("items_added"),
             "time_ms": data.get("time_ms"),
         }
+        if isinstance(data.get("retrieval_timing"), dict):
+            step["retrieval_timing"] = data["retrieval_timing"]
+        if data.get("skipped"):
+            step["skipped"] = True
+        return step
     if event == "note":
         text = str(data.get("text") or "")
         return {"kind": "note", "status": "done", "text": text} if text else None

@@ -117,3 +117,21 @@ async def test_ensure_creates_the_record_if_run_turn_did_not_begin():
     bridge, _ = await make_bridge()
     bridge.ensure("p1", KNOWLEDGE_PROFILE, "补建的问题")
     assert bridge.finish("p1")["question"] == "补建的问题"
+
+
+def test_outer_timing_subtracts_temporary_session_creation_from_transport_overhead():
+    from src.subagent.bridge import with_outer_timing_stats
+
+    stats = with_outer_timing_stats(
+        {
+            "aks_time_ms": 326.0,
+            "aks_client_time_ms": 824.0,
+            "session_create_time_ms": 490.0,
+            "subagent_queue_ms": 1.0,
+            "subagent_result_processing_ms": 2.0,
+        },
+        828.0,
+    )
+
+    assert stats["aks_transport_overhead_ms"] == 8.0
+    assert stats["subagent_dispatch_overhead_ms"] == 1.0

@@ -91,3 +91,19 @@ def test_phase_value():
     assert frame_to_phase("phase", {"value": "done"}) is None
     assert frame_to_phase("tool_call.started", {"value": "thinking"}) is None
     assert frame_to_phase("phase", None) is None
+
+
+def test_retrieval_timing_and_skip_survive_persistence_model():
+    from db.mongodb.models.agent_message import SubagentStepEntry
+
+    timing = {"execution_time_ms": 100.0, "phase_timings": {"recall_ms": 80.0}}
+    step = frame_to_step("tool_call.completed", {
+        "id": "call_1",
+        "name": "search_knowledge_base",
+        "retrieval_timing": timing,
+        "skipped": True,
+    })
+    assert step["retrieval_timing"] == timing
+    persisted = SubagentStepEntry(**step)
+    assert persisted.retrieval_timing == timing
+    assert persisted.skipped is True
