@@ -21,6 +21,10 @@ PREFIX = "mcp_folio_knowledge__"
 CATALOG = {"list_documents", "get_document_info", "get_knowledge_base_overview"}
 NAMES = {PREFIX + n for n in CATALOG | {"search_knowledge_base", "grep_chunks", "read_chunks"}}
 BASE = "/internal/knowledge/v1"
+DOCKER_HTTP = {
+    "AKS": {"http://aks-api:8000", "http://aks-api-jp:8000"},
+    "SKILL": {"http://skill-service:8001", "http://skill-service-jp:8001"},
+}
 CALL_LIMIT = 12
 ACCESS_ERRORS = {401: "UNAUTHENTICATED", 403: "FORBIDDEN", 404: "TARGET_UNAVAILABLE"}
 FINISH = "停止调用工具，依据本轮已查证的内容作答，保留 [cN]，未核实的部分明确标注。"
@@ -48,19 +52,20 @@ def enabled(user_id, session_id):
 
 def client(role, timeout):
     env = get_env_manager()
-    # The private mTLS listener can differ from the ordinary service endpoint.
     default = env.get_skill_service_url() if role == "SKILL" else env.get_aks_base_url()
     url = os.getenv(f"KNOWLEDGE_{role}_URL", default).rstrip("/")
     parts = urlsplit(url)
+    if not parts.hostname or parts.username is not None or parts.path or parts.query or parts.fragment:
+        raise ValueError("invalid knowledge service origin")
     if parts.scheme == "https":
         verify = ssl.create_default_context(cafile=os.getenv("KNOWLEDGE_CA_FILE"))
         if os.getenv("KNOWLEDGE_CLIENT_CERT"):
             verify.load_cert_chain(os.environ["KNOWLEDGE_CLIENT_CERT"], os.environ["KNOWLEDGE_CLIENT_KEY"])
-    elif parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}:
+    elif parts.scheme == "http" and (parts.hostname in {"localhost", "127.0.0.1", "::1"} or url in DOCKER_HTTP[role]):
         verify = True
     else:
-        raise ValueError("internal services require TLS")
-    return httpx.AsyncClient(base_url=url, timeout=timeout, verify=verify, trust_env=False,
+        raise ValueError("internal services outside trusted Docker endpoints or loopback require TLS")
+    return httpx.AsyncClient(base_url=url, timeout=timeout, verify=verify, trust_env=False, follow_redirects=False,
                              headers={"X-Folio-Workload": os.environ[f"KNOWLEDGE_AGENT_{role}_TOKEN"]})
 
 

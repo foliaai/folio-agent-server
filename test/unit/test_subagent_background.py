@@ -864,6 +864,29 @@ async def test_mcp_private_endpoint(monkeypatch, role):
         km.client(role, 3)
 
 
+@pytest.mark.parametrize("role,host,port", [("AKS", "aks-api", 8000), ("SKILL", "skill-service", 8001)])
+async def test_mcp_docker_endpoint(monkeypatch, role, host, port):
+    monkeypatch.setattr(km, "get_env_manager", lambda: SimpleNamespace(
+        get_aks_base_url=lambda: "http://aks-api:8000",
+        get_skill_service_url=lambda: "http://skill-service:8001",
+    ))
+    key = f"KNOWLEDGE_{role}_URL"
+    monkeypatch.setenv(f"KNOWLEDGE_AGENT_{role}_TOKEN", "fixture")
+    for suffix in ("", "-jp"):
+        url = f"http://{host}{suffix}:{port}"
+        monkeypatch.setenv(key, url)
+        async with km.client(role, 3) as http:
+            assert str(http.base_url).rstrip("/") == url
+            assert not http.follow_redirects and not http.trust_env
+            assert http.headers["X-Folio-Workload"] == "fixture"
+    other = "skill-service:8001" if role == "AKS" else "aks-api:8000"
+    for addr in (other, f"{host}:8080", f"{host}.invalid:{port}", f"user@{host}:{port}",
+                 f"host.docker.internal:{port}", f"{host}:{port}/other", f"{host}:{port}?extra=1"):
+        monkeypatch.setenv(key, "http://" + addr)
+        with pytest.raises(ValueError):
+            km.client(role, 3)
+
+
 async def test_mcp_root_allowlist(monkeypatch):
     """AC-E2E-005: rollout is opt-in and bound to the authenticated session."""
     monkeypatch.setenv("KNOWLEDGE_PATH", "mcp_v1")
