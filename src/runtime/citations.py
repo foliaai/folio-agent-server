@@ -104,12 +104,11 @@ class CitationRegistry:
 
     def __init__(self) -> None:
         self._next: int = 1
-        self._by_alias: Dict[str, Dict[str, Any]] = {}
         self._turn: List[Dict[str, Any]] = []
 
     def begin_turn(self, seed: Optional[Iterable[Any]] = None) -> None:
         """新的一轮开始：重置"本轮带回的引用"（唤醒轮可预置本批后台子任务带回的引用）。
-        会话级的编号与已登记的引用都保留。"""
+        会话级只保留递增编号，旧引用不再作为证据。"""
         self._turn = [dict(c) for c in (seed or []) if isinstance(c, dict)]
 
     def register(self, citations: Iterable[Any]) -> RegisteredCitations:
@@ -130,24 +129,9 @@ class CitationRegistry:
             item["alias"] = new_alias
             if old_no:
                 renaming[str(old_no)] = new_alias
-            self._by_alias[new_alias] = item
             self._turn.append(item)
             items.append(item)
         return RegisteredCitations(items=items, _renaming=renaming)
-
-    def resolve(self, text: str) -> List[Dict[str, Any]]:
-        """正文里引用到的引用对象，按标记出现的顺序（同一个编号只取一次）；查不到的标记跳过"""
-        out: List[Dict[str, Any]] = []
-        seen: set = set()
-        for no in _alias_numbers_in(text):
-            if no in seen:
-                continue
-            item = self._by_alias.get(f"c{no}")
-            if item is None:
-                continue
-            seen.add(no)
-            out.append(item)
-        return out
 
     def has_marks(self, text: str) -> bool:
         """正文里有没有 [cN] 标记"""
@@ -166,7 +150,6 @@ class CitationRegistry:
                 no = _alias_no(raw.get("alias"))
                 if not no:
                     continue
-                self._by_alias[f"c{no}"] = raw
                 self._next = max(self._next, no + 1)
 
 

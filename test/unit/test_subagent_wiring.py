@@ -16,17 +16,19 @@ import pytest
 from agents import RunItemStreamEvent, set_tracing_disabled
 from agents.tool_context import ToolContext
 
-from api.routes.v1.sessions import _build_segments, _to_message_item
+from api.routes.v1.sessions import _to_message_item
 from db.mongodb.models.agent_message import AgentMessage, ToolCallEntry
 from db.mongodb.repositories import agent_message_repo
-from src.runtime import agent_loop
+from src.runtime import agent_loop, turn_events
+from src.runtime.turn_events import TurnEvents
+from src.runtime.ws_protocol import ServerFrameType as Frame
 from src.runtime.agent_loop import SessionState, run_turn
 from src.subagent import restore_session_state
 from src.subagent.guardrails import SubagentLimits
 from src.subagent.knowledge import runner as knowledge_runner_mod
 from src.subagent.knowledge.client import AksChatTurnClient
 from src.tools.registry import ToolDeps, TOOLS_REGISTRY, build_homepage_tools
-from test.unit.test_subagent_local import _FakeGateway, _text_turn, _tool_call_turn, web_search, install as install_local
+from test.unit.test_subagent_local import _FakeGateway, _text_turn, _tool_call_turn, install as install_local
 
 set_tracing_disabled(True)
 
@@ -135,6 +137,8 @@ class _ScriptedRun:
 @pytest.fixture
 def wired(monkeypatch):
     """替掉模型、网关、外部工具；知识系统换成可编排的假的"""
+    # This fixture simulates AKS chat SSE, not the container's live Knowledge MCP endpoint.
+    monkeypatch.setenv("KNOWLEDGE_PATH", "legacy")
     state = SimpleNamespace(requests=[], responses=[])
 
     def handler(request):
@@ -195,10 +199,11 @@ async def test_knowledge_call_frames_citations_and_record(wired):
 
     # 帧序：中间那条消息的 message.done 在工具调用之前收尾；最后那条在流结束后才发
     assert [f["type"] for f in frames] == [
-        "message.done", "tool_call.started", "subagent.started", *["subagent.progress"] * 5,
-        "subagent.done", "tool_call.completed", "message.done", "turn.done",
+        "content.delta", "message.done", "tool_call.started", "subagent.started", *["subagent.progress"] * 5,
+        "subagent.done", "tool_call.completed", "content.delta", "message.done", "turn.done",
     ]
-    assert frames[0]["data"] == {"role": "assistant", "finish_reason": "stop", "time_ms": frames[0]["data"]["time_ms"]}
+    assert frames[1]["data"] == {"role": "assistant", "finish_reason": "stop", "time_ms": frames[1]["data"]["time_ms"]}
+    assert record.trace == [{"kind": "text", "text": "我到知识库里查一下。"}, {"kind": "tool", "id": "p1"}]
     assert of_type(frames, "tool_call.started") == [{"id": "p1", "name": "ask_knowledge_agent"}]
     assert of_type(frames, "subagent.started") == [{"id": "p1", "name": "ask_knowledge_agent", "task": QUESTION}]
     assert {f["data"]["id"] for f in frames if f["type"] == "subagent.progress"} == {"p1"}
@@ -424,7 +429,7 @@ async def test_restore_session_state(monkeypatch):
     await restore_session_state(session, items)
 
     assert session.spawn_count == 2, "会话额度接着已有的调用数算"
-    assert [c["file_name"] for c in session.citations.resolve("[c3] 与 [c1]")] == ["C.pdf", "A.pdf"]
+    assert session.citations.turn_citations() == [], "恢复会话不能把历史来源当作本轮证据"
     assert session.citations.register([cite("c1", "D.pdf")]).items[0]["alias"] == "c4", "编号不回退"
 
 
@@ -440,7 +445,7 @@ def test_persisted_shapes_survive_the_models():
     }
     # Beanie 文档要连库才能实例化：回放接口只读属性，用同形的替身
     row = SimpleNamespace(
-        id="agentmsg_1_a", session_id="s", role="assistant", content="…[c1]", thinking=None, thinking_ms=None,
+        id="agentmsg_1_a", session_id="s", role="assistant", content="…[c1]", trace=[{"kind": "tool", "id": "p1"}], thinking_ms=None,
         tool_calls=[ToolCallEntry(id="p1", name="ask_knowledge_agent", arguments={"question": QUESTION},
                                   result_brief="…", time_ms=9000, subagent=subagent)],
         usage=None, attachments=[], finish_reason="stop", create_time=None, items=[],
@@ -457,40 +462,54 @@ def test_persisted_shapes_survive_the_models():
     assert plain["citations"] == [] and plain["tool_calls"][0]["subagent"] is None, "旧消息向后兼容"
 
 
-def test_replay_segments_keep_text_messages_in_order():
-    """回放段按 items 的发生顺序：思考 → 旁白 → 工具调用 → 最终回答。
-    最后一条文字消息只打 final 标记（正文取行上的 content，不重复下发）。"""
-    def row(role, items, content):
-        return SimpleNamespace(role=role, items=items, content=content)
+async def test_turn_trace_keeps_published_events_only():
+    """AC-AGT-009: discarding an answer leaves surrounding reasoning and tool order intact."""
+    frames = []
 
-    def said(text):
-        # SDK 给 chat completions 的消息项补的 id 就是这个占位符（同轮多条都一样）
-        return {"type": "message", "id": "__fake_id__", "role": "assistant", "status": "completed",
-                "content": [{"type": "output_text", "text": text, "annotations": []}]}
+    async def send(frame):
+        frames.append(frame)
 
-    narration = "我先查一下你的资料库里有没有相关资料。"
-    answer = "# 对比\n\n结论…[c1]"
-    m = row("assistant", [
-        {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "先想一下"}]},
-        said(narration),
-        {"type": "function_call", "call_id": "p1", "name": "ask_knowledge_agent", "arguments": "{}"},
-        {"type": "function_call_output", "call_id": "p1", "output": "…"},
-        said(answer),
-    ], answer)
-    assert _build_segments(m) == [
-        {"kind": "thinking", "text": "先想一下"},
-        {"kind": "text", "id": "msg-1", "text": narration},
-        {"kind": "tool", "id": "p1", "name": "ask_knowledge_agent"},
-        {"kind": "text", "id": "msg-4", "final": True},
-    ], "文字段的 id 是 items 里的序号（占位 id 同轮多条相同，不能直接用）"
-
-    # 纯文本轮：只有一条 final；没有任何段 → None；user 行不派生
-    assert _build_segments(row("assistant", [said("你好")], "你好")) == [{"kind": "text", "id": "msg-0", "final": True}]
-    assert _build_segments(row("assistant", [], "")) is None
-    assert _build_segments(row("user", [said("问题")], "问题")) is None
+    events = TurnEvents(send, strict=False, started=0)
+    await events.reasoning("先想")
+    await events.reasoning("一下")
+    await events.emit(Frame.TOOL_CALL_STARTED, id="p1", name="web_search")
+    await events.reasoning("再想")
+    await events.emit(Frame.CONTENT_DELTA, text="失效", citations=[{"alias": "c1"}])
+    await events.commit("资料不足", [])
+    await events.finish(None)
+    assert events.trace == [
+        {"kind": "thinking", "text": "先想一下"}, {"kind": "tool", "id": "p1"},
+        {"kind": "thinking", "text": "再想"},
+    ]
+    assert events.answer == "资料不足" and events.citations == []
+    with pytest.raises(RuntimeError):
+        await events.emit(Frame.CONTENT_DELTA, text="late")
+    assert frames[-1]["type"] == "turn.done"
 
 
-async def test_bridge_forwards_both_kinds_of_reasoning_delta():
+async def test_turn_excludes_tool_wait_from_reasoning_time(monkeypatch):
+    """AC-AGT-008: separate SDK requests must not include the intervening tool wait."""
+    emitted = []
+
+    async def send(frame):
+        emitted.append(frame)
+
+    clock = iter([1.0, 1.25, 39.0, 39.5])
+    monkeypatch.setattr(turn_events, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    events = TurnEvents(send, strict=True, started=0)
+    await events.reasoning("private")
+    events.end_thinking()
+    await events.emit(Frame.TOOL_CALL_STARTED, id="t", name="search")
+    await events.reasoning("private")
+    events.end_thinking()
+    assert events.thinking_ms == 750
+    assert [f["data"] for f in emitted] == [
+        {"phase": "thinking"}, {"id": "t", "name": "search"}, {"phase": "thinking"},
+    ]
+    assert events.trace == [{"kind": "tool", "id": "t"}]
+
+
+async def test_turn_forwards_both_kinds_of_reasoning_delta():
     """SDK 的思考增量有两种事件，都要变成 thinking.delta：reasoning_content 字段走
     Summary；第三方平台的 reasoning 字段走 ResponseReasoningTextDeltaEvent（默认模型
     deepseek 是后者——漏了它实时就没有思考帧，只有刷新后的回放里有）。"""
@@ -505,10 +524,12 @@ async def test_bridge_forwards_both_kinds_of_reasoning_delta():
     async def send(frame):
         frames.append(frame)
 
-    bridge = agent_loop._StreamBridge(send)
+    events = TurnEvents(send, strict=False, started=0)
+    evidence = SimpleNamespace(denied=False, requires_check=False, has_pending=False,
+                               release=lambda text: [{"text": text}])
 
     async def feed(event):
-        await bridge.feed(SimpleNamespace(data=event))
+        await events._delta(event, evidence)
 
     await feed(ResponseReasoningTextDeltaEvent(delta="想", item_id="r", output_index=0, content_index=0,
                                                sequence_number=1, type="response.reasoning_text.delta"))
@@ -522,8 +543,8 @@ async def test_bridge_forwards_both_kinds_of_reasoning_delta():
         ("thinking.delta", "再想"),
         ("content.delta", "答"),
     ]
-    assert bridge.thinking == "想再想"
-    assert bridge.thinking_ms is not None, "思考耗时记下了（以前这种模型恒为 None，回放头部没有思考用时）"
+    assert events.trace == [{"kind": "thinking", "text": "想再想"}]
+    assert events.thinking_ms is not None, "思考耗时记下了（以前这种模型恒为 None，回放头部没有思考用时）"
 
 
 def test_tool_registry_no_longer_lists_kb_retrieval():

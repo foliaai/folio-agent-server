@@ -27,13 +27,14 @@ class ServerFrameType(str, enum.Enum):
 
     SESSION_READY = "session.ready"
     THINKING_DELTA = "thinking.delta"        # {"text"}
-    CONTENT_DELTA = "content.delta"          # {"text"}
-    TOOL_CALL_STARTED = "tool_call.started"  # {"index"?, "id", "name"}
-    TOOL_CALL_ARGS_DELTA = "tool_call.args_delta"  # {"index"?, "id", "text"}
+    TURN_PHASE = "turn.phase"                # {"phase": "thinking" | "answering" | "checking" | "reviewing"}
+    CONTENT_DELTA = "content.delta"          # {"text", "citations"?}
+    CONTENT_RESET = "content.reset"          # discard the open paragraph stream, not the tool trace
+    TOOL_CALL_STARTED = "tool_call.started"  # {"id", "name"}
     TOOL_CALL_COMPLETED = "tool_call.completed"    # {"id", "name", "args", "result_brief", "time_ms", "start_offset_ms"?}
     MESSAGE_DONE = "message.done"            # {"message_id"?, "role", "finish_reason", "usage"?, "time_ms", "citations"?}
     TURN_DONE = "turn.done"                  # {"rounds", "tool_calls_count", "time_ms"}
-    USAGE = "usage"                          # {"input_tokens", "output_tokens", "total_tokens", "cached_tokens"}
+    USAGE = "usage"                          # Turn usage plus observed thinking_ms
     ERROR = "error"                          # {"phase", "error", "cancelled"?}
     PONG = "pong"                            # {}
 

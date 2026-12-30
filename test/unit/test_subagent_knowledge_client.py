@@ -105,7 +105,6 @@ def make_turn():
     session = SessionState(session_id="s")
     session.citations.begin_turn()
     turn = TurnContext(
-        send=send,
         bridge=SubagentBridge(send),
         deps=ToolDeps(user_id="u-alice", auth_token="tok-alice"),
         session=session,

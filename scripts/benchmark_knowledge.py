@@ -89,6 +89,8 @@ class Timeline:
                  if isinstance(step.get(key), (int, float))}
                 for step in data.get("steps", []) if step.get("kind") == "tool"
             ]
+        elif event == "content.reset" and self.trigger:
+            self.first_text = None
         elif event == "content.delta" and self.trigger and data.get("text") and self.first_text is None:
             self.first_text = ms
         elif event == "message.done" and self.trigger:

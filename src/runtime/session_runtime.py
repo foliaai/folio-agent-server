@@ -82,7 +82,7 @@ async def default_persist_turn(record: TurnRecord) -> None:
                 user_id=record.user_id,
                 assistant_items=record.assistant_items,
                 assistant_content=record.assistant_content,
-                thinking=record.thinking,
+                trace=record.trace,
                 thinking_ms=record.thinking_ms,
                 tool_calls=record.tool_calls or None,
                 usage=record.usage,
@@ -107,7 +107,7 @@ async def default_persist_turn(record: TurnRecord) -> None:
                 knowledge_version=record.knowledge_version,
                 web_sources=record.web_sources,
                 assistant_content=record.assistant_content,
-                thinking=record.thinking,
+                trace=record.trace,
                 thinking_ms=record.thinking_ms,
                 tool_calls=record.tool_calls or None,
                 usage=record.usage,
@@ -444,15 +444,24 @@ class SessionRuntime:
     ) -> None:
         barrier = TurnPersistBarrier()
         persisting_scheduled = False
+        owner = asyncio.current_task()
+
+        async def send_turn(frame: dict) -> None:
+            # A provider may consume cancellation and deliver a final buffered chunk.
+            # Background tasks have their own call IDs and outlive this foreground lease.
+            if self.closed or owner is not self._active_turn_task or owner is self._stopping_task:
+                raise asyncio.CancelledError
+            await self.broadcast(frame)
+
         try:
             if trigger == "user":
-                await self.broadcast(make_frame(ServerFrameType.SESSION_READY, session_id=self.session_id))
+                await send_turn(make_frame(ServerFrameType.SESSION_READY, session_id=self.session_id))
             started_payload: Dict[str, Any] = {"session_id": self.session_id, "trigger": trigger}
             if knowledge_scope != AUTO_SCOPE:
                 started_payload["knowledge_scope"] = knowledge_scope.snapshot()
             if subagent_ids:
                 started_payload["subagent_ids"] = subagent_ids
-            await self.broadcast(make_frame(ServerFrameType.TURN_STARTED, **started_payload))
+            await send_turn(make_frame(ServerFrameType.TURN_STARTED, **started_payload))
 
             deps = ToolDeps(
                 user_id=self.user_id,
@@ -464,7 +473,7 @@ class SessionRuntime:
             )
             with measure_http():
                 record = await run_turn(
-                    self.broadcast, self.session, message, deps,
+                    send_turn, self.session, message, deps,
                     model=model, thinking_level=thinking_level,
                     attachments=attachments, stubs_block=stubs_block, image_parts=image_parts,
                     bg_manager=self.bg_manager, persist_barrier=barrier, trigger=trigger,
@@ -501,7 +510,7 @@ class SessionRuntime:
                     self._inbox[:0] = batch
                 else:
                     self._held_results[:0] = batch
-            if not self.closed:
+            if not self.closed and owner is self._active_turn_task:
                 # 被用户发言抢占的那一轮带上 preempted：前端不动状态，紧接着的 turn.started 收拾现场
                 extra = {"cancelled": True, "preempted": True} if (
                     trigger == "subagent" and self._preempting_wakeup
@@ -511,7 +520,7 @@ class SessionRuntime:
         except Exception as e:  # noqa: BLE001
             barrier.mark(persisted=False)
             logger.error("turn crashed: session={} trigger={} error={}", self.session_id, trigger, type(e).__name__)
-            if not self.closed:
+            if not self.closed and owner is self._active_turn_task:
                 await self.broadcast(make_error_frame("chat_stream", "本轮对话未完成，请稍后重试。"))
         finally:
             me = asyncio.current_task()

@@ -96,7 +96,6 @@ def make_turn(session=None, limits=None):
         pass
 
     return TurnContext(
-        send=send,
         bridge=SubagentBridge(send),
         deps=ToolDeps(),
         session=session or SessionState(session_id="s"),

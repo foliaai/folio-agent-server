@@ -10,9 +10,7 @@
     通用工具面（web_search / code_execute + 附件工作空间工具）+ 子 agent
     （ask_knowledge_agent / ask_research_agent，见 src/subagent）+ 外部工具
     （MCP 网关，每轮动态装配，见 src/tools/external.py），
-    流式事件桥接为平台 WS 帧（ws_protocol）。
-    事件桥接对 SDK 0.x 的事件形状做了防御处理（raw chunk 取法、
-    非标准 reasoning_content 字段），SDK 升级时只需改本文件。
+    TurnEvents 统一处理 SDK 事件；工具记录和正文证据分别由 ToolEvents 和 AnswerEvidence 处理。
 @Modify History:
     2026-11-26 接入外部工具（MCP 网关）：每轮拉清单、与内置工具并列挂到 Agent
     2026-12-07 接入子 agent（docs/子agent设计与实施方案.md）：subagent.* 帧、
@@ -32,22 +30,21 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from agents import Agent, FunctionTool, ModelSettings, RawResponsesStreamEvent, RunHooks, RunItemStreamEvent, Runner
+from agents import Agent, FunctionTool, ModelSettings, RunHooks, Runner
 from loguru import logger
 from openai.types.shared import Reasoning
 
+from src.runtime.answer_evidence import AnswerEvidence
 from src.runtime.citations import CitationRegistry, cited_evidence
 from src.runtime.model_client import DEFAULT_MODEL, get_chat_model, http_counts
-from src.runtime.ws_protocol import ServerFrameType, make_frame
+from src.runtime.tool_events import ToolEvents
+from src.runtime.turn_events import TurnEvents
 from src.subagent import (
     BackgroundSubagentManager,
     SubagentBridge,
     TurnPersistBarrier,
     build_subagent_tools,
     get_limits,
-    is_subagent_tool,
-    message_text,
-    task_text,
 )
 from src.subagent.guardrails import SubagentError
 from src.subagent.knowledge.runner import KnowledgeRunner
@@ -69,7 +66,7 @@ def build_model_settings(model: Optional[str], thinking_level: Optional[str]) ->
 
     链路：registry.resolve_reasoning_effort（pi 档位 → effort 字符串，spec 翻译）
     → thinking_adapter.adapt（effort → 厂商参数字典：reasoning_effort + extra_body）
-    → ModelSettings(reasoning=Reasoning(effort), extra_args={"extra_body": ...})。
+    → ModelSettings(reasoning=Reasoning(effort), extra_body=...)。
     无 thinking_level 或翻译为"不下发"时返回 None（模型默认行为）。
     """
     if not thinking_level:
@@ -173,28 +170,6 @@ class SessionState:
     spawn_count: int = 0
 
 
-def _extract_assistant_text(items: List[Dict[str, Any]]) -> str:
-    """取本轮最后一条 assistant item 的正文。
-
-    SDK to_input_list 里 assistant 的 content 有两种形状：
-    - 纯字符串（chat completions 风格）
-    - Responses 风格列表 [{"type": "output_text", "text": ..., "annotations": []}]
-    """
-    for it in reversed(items):
-        if it.get("role") != "assistant":
-            continue
-        content = it.get("content")
-        if isinstance(content, str) and content:
-            return content
-        if isinstance(content, list):
-            text = "".join(
-                part.get("text", "") for part in content if isinstance(part, dict)
-            )
-            if text:
-                return text
-    return ""
-
-
 @dataclass
 class TurnRecord:
     """一轮对话的落库载荷（run_turn 正常结束后返回；中断不产生）"""
@@ -204,7 +179,7 @@ class TurnRecord:
     user_item: Dict[str, Any]
     assistant_items: List[Dict[str, Any]]
     assistant_content: str
-    thinking: Optional[str] = None
+    trace: List[Dict[str, Any]] = field(default_factory=list)
     thinking_ms: Optional[float] = None
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     usage: Optional[Dict[str, Any]] = None
@@ -226,74 +201,6 @@ class TurnRecord:
     dispatched_subagent_ids: List[str] = field(default_factory=list)
     knowledge_scope: Dict[str, Any] = field(default_factory=lambda: {"mode": "auto"})
     web_sources: List[Dict[str, str]] = field(default_factory=list)
-
-
-class _StreamBridge:
-    """
-    SDK 流事件 → 平台帧桥 + 落库侧采样。
-
-    本版 openai-agents 会把 ChatCompletions 流转译成 Responses 风格事件
-    （ResponseTextDeltaEvent / ResponseReasoningSummaryTextDeltaEvent /
-    ResponseReasoningTextDeltaEvent / ResponseFunctionCallArgumentsDeltaEvent，
-    delta 字段是裸 str）。按类名字符串分发——SDK 0.x 事件形状会漂，收敛在这一个类里处理。
-
-    思考增量有两种事件，都要转：reasoning_content 字段走 Summary；第三方平台的
-    reasoning 字段走 ResponseReasoningTextDeltaEvent（默认模型 deepseek 就是这种——
-    只认前一种时实时没有思考帧，落库 items 里却有，刷新后才看得到）。
-
-    落库采样（WS 帧发完顺手记，不额外扫流）：
-    - thinking 全文累积（reasoning delta）；
-    - thinking_ms = 首个思考增量 → 首个正文/工具参数增量（思考到产出的墙钟）。
-    """
-
-    def __init__(self, send: SendFn):
-        self._send = send
-        self.thinking_text: List[str] = []
-        self.thinking_t0: Optional[float] = None
-        self.thinking_t1: Optional[float] = None
-
-    @property
-    def thinking(self) -> Optional[str]:
-        return "".join(self.thinking_text) or None
-
-    @property
-    def thinking_ms(self) -> Optional[float]:
-        if self.thinking_t0 is None or self.thinking_t1 is None:
-            return None
-        return (self.thinking_t1 - self.thinking_t0) * 1000
-
-    def _mark_thinking_start(self) -> None:
-        if self.thinking_t0 is None:
-            self.thinking_t0 = time.monotonic()
-
-    def _mark_thinking_end(self) -> None:
-        if self.thinking_t0 is not None and self.thinking_t1 is None:
-            self.thinking_t1 = time.monotonic()
-
-    async def feed(self, ev: RawResponsesStreamEvent) -> None:
-        data = ev.data
-        cls = type(data).__name__
-
-        if cls == "ResponseTextDeltaEvent":
-            if data.delta:
-                self._mark_thinking_end()
-                await self._send(make_frame(ServerFrameType.CONTENT_DELTA, text=data.delta))
-        elif cls in ("ResponseReasoningSummaryTextDeltaEvent", "ResponseReasoningTextDeltaEvent"):
-            if data.delta:
-                self._mark_thinking_start()
-                self.thinking_text.append(data.delta)
-                await self._send(make_frame(ServerFrameType.THINKING_DELTA, text=data.delta))
-        elif cls == "ResponseFunctionCallArgumentsDeltaEvent":
-            if data.delta:
-                self._mark_thinking_end()
-                await self._send(
-                    make_frame(
-                        ServerFrameType.TOOL_CALL_ARGS_DELTA,
-                        id=getattr(data, "item_id", ""),
-                        text=data.delta,
-                    )
-                )
-        # 其余事件（created/added/done 等）为结构边界，无增量载荷，不转发
 
 
 class _ToolTimings(RunHooks[ToolDeps]):
@@ -392,6 +299,18 @@ def _cached_tokens(usage: Any) -> int:
     return int(getattr(details, "cached_tokens", 0) or 0)
 
 
+def _reasoning_tokens(responses) -> Optional[int]:
+    """SDK normalized usage fabricates zero for absent counts. Require complete provider data."""
+    total = 0
+    for response in responses:
+        raw = response.raw_usage or {}
+        value = (raw.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        if not isinstance(value, int) or value < 0:
+            return None
+        total += value
+    return total if responses else None
+
+
 def _request_stats(review):
     counts = http_counts.get()
     return {
@@ -403,9 +322,9 @@ def _request_stats(review):
     }
 
 
-async def _evidence_turn(turn: TurnContext, message: str, started: float, thinking_level: Optional[str]) -> TurnRecord:
+async def _evidence_turn(turn: TurnContext, message: str, events: TurnEvents, thinking_level: Optional[str]) -> TurnRecord:
     """An isolated headless turn: no previous answers, workspace, MCP or web-capable parent."""
-    session, deps, send = turn.session, turn.deps, turn.send
+    session, deps = turn.session, turn.deps
 
     async def ignore(_event: Any) -> None:
         # Only validated final content may leave this path, never intermediate model narration.
@@ -421,7 +340,7 @@ async def _evidence_turn(turn: TurnContext, message: str, started: float, thinki
             async with turn.limits.slot():
                 answer, citations, knowledge_stats, _ = await KnowledgeRunner.run_body(
                     turn, message, ignore, ignore,
-                    trace_id=f"strict-{session.session_id}-{int(started * 1000)}",
+                    trace_id=f"strict-{session.session_id}-{int(time.monotonic() * 1000)}",
                 )
         except SubagentError:
             answer = "未能读取指定资料，请检查资料权限、索引状态或稍后重试。"
@@ -454,15 +373,11 @@ async def _evidence_turn(turn: TurnContext, message: str, started: float, thinki
         citations = cited_evidence(answer, citations, check_paragraphs=True)
         if not citations:
             answer = "指定资料不足，无法依据当前资料确认。"
-    elapsed = int((time.monotonic() - started) * 1000)
-    await send(make_frame(ServerFrameType.CONTENT_DELTA, text=answer))
-    await send(make_frame(ServerFrameType.MESSAGE_DONE, role="assistant", finish_reason="stop",
-                          citations=citations, time_ms=elapsed))
+    await events.commit(answer, citations)
     metrics = _request_stats(result)
-    await send(make_frame(ServerFrameType.TURN_DONE, rounds=1, tool_calls_count=1, time_ms=elapsed,
-                          knowledge_version="legacy", model_requests=metrics["review_requests"],
-                          **metrics, knowledge_requests=knowledge_stats.get("rounds"),
-                          knowledge_tokens=knowledge_stats.get("tokens")))
+    await events.finish(None, rounds=1, tool_calls_count=1, knowledge_version="legacy",
+                        model_requests=metrics["review_requests"], **metrics,
+                        knowledge_requests=knowledge_stats.get("rounds"), knowledge_tokens=knowledge_stats.get("tokens"))
     user_item = {"role": "user", "content": message}
     assistant = {"role": "assistant", "content": answer}
     session.history.extend([user_item, assistant])
@@ -474,41 +389,9 @@ async def _evidence_turn(turn: TurnContext, message: str, started: float, thinki
     )
 
 
-async def _checked_answer(turn, draft, sources, wakeup):
+async def _review(turn: TurnContext, events: TurnEvents, draft: str, used: list[dict]):
+    await events.phase("reviewing")
     root = turn.knowledge_root
-    strict = turn.deps.knowledge_scope.strict
-    insufficient = ("指定资料不足，无法依据当前资料确认。", [], None)
-    if root:
-        if root.failure == "UNAUTHENTICATED":
-            return "资料授权已失效，请重新登录后再试。", [], None
-        if root.failure in {"FORBIDDEN", "SCOPE_DENIED", "TARGET_UNAVAILABLE"}:
-            return "指定资料不可用或超出读取权限，请检查所选资料范围。", [], None
-        if root.failure == "BUDGET_EXHAUSTED":
-            return "本次资料查询已达到服务端预算上限，请缩小查询范围后重试。", [], None
-        if root.failure == "TIMEOUT":
-            return "本次资料查询超时，请缩小查询范围后重试。", [], None
-        if root.blocked:
-            return "本次资料查询未完成，请稍后重试。", [], None
-        if root.delegated and turn.bg_manager is not None:
-            return "已委托知识助手查证，完成后会汇报结果。", [], None
-        if not root.coverage.issuperset(range(len(root.payload["targets"]))):
-            return insufficient
-    if not sources or not draft.strip():
-        return insufficient
-    chunks = [s for s in sources if not s.get("source_type") and not s["chunk_id"].startswith("catalog:")]
-    if not chunks:
-        if turn.session.citations.has_marks(draft):
-            return insufficient
-        if strict:
-            answer = root.catalog_text()
-            return (answer, sources, None) if answer else insufficient
-        return draft, sources, None
-    cited = cited_evidence(draft, chunks, check_paragraphs=strict)
-    if not cited:
-        return insufficient
-    used = cited + [s for s in sources if s not in chunks]
-    if not strict or wakeup:
-        return draft, used, None
     reviewer = Agent(
         name="folio-knowledge-review",
         instructions=(
@@ -519,21 +402,21 @@ async def _checked_answer(turn, draft, sources, wakeup):
     )
     packet = dict(question=root.query, draft=draft, sources=used, excerpts=root.excerpts, catalog=root.catalog)
     try:
-        result = await Runner.run(reviewer, json.dumps(packet, ensure_ascii=False), context=ToolDeps(), max_turns=1)
-        if str(result.final_output).strip() == "PASS":
-            return draft, used, result
-        return insufficient[0], [], result
-    except Exception:
-        return insufficient
+        return await Runner.run(reviewer, json.dumps(packet, ensure_ascii=False), context=ToolDeps(), max_turns=1)
+    except Exception as exc:
+        logger.warning(f"Knowledge review failed: {type(exc).__name__}")
+        return None
 
 
-def _budgeted_tools(tools, root, guarded, timings):
+def _budgeted_tools(tools, root, timings):
     """The SDK evaluates is_enabled each round. Do not mutate shared built-ins."""
+    scoped = bool(root.payload["targets"] or root.payload["scope"].get("strict"))
+
     def available(name, _ctx, _agent):
         knowledge = name in km.NAMES or name == "ask_knowledge_agent"
-        if (guarded or root.reserved_calls) and timings.completed_tool_round >= MAX_TURNS - 1:
+        if (scoped or root.reserved_calls) and timings.completed_tool_round >= MAX_TURNS - 1:
             return False
-        if guarded or knowledge:
+        if scoped or knowledge:
             if root.blocked or not root.remaining_calls:
                 return False
         if knowledge:
@@ -584,25 +467,24 @@ async def run_turn(
     # 子 agent：工具闭包里带着本轮的上下文（发帧、桥、会话、后台管理器），所以每轮新建。
     # 引用编号是会话级的，这里重置"本轮带回的引用"（唤醒轮可预置本批后台任务带回的引用）。
     session.citations.begin_turn(seed=seed_citations)
-    spawn_bridge = SubagentBridge(send)
     inline = trigger == "user" and deps.knowledge_scope.inline_ids(message)
     use_mcp = trigger == "user" and km.enabled(deps.user_id, session.session_id)
     root = (km.KnowledgeRoot(deps, session, message)
             if use_mcp and deps.knowledge_scope.mode != "off" else None)
-    strict = bool(root and deps.knowledge_scope.strict)
-    guarded = bool(strict or (root and inline) or wakeup_root)
+    strict = deps.knowledge_scope.strict
+    events = TurnEvents(send, strict=strict, started=started)
     if strict:
         bg_manager = None
         deps = ToolDeps(user_id=deps.user_id, auth_token=deps.auth_token, knowledge_scope=deps.knowledge_scope)
         attachments, stubs_block, image_parts, status_note = [], "", [], ""
     turn = TurnContext(
-        send=send, bridge=spawn_bridge, deps=deps, session=session, limits=get_limits(),
+        bridge=SubagentBridge(events.publish), deps=deps, session=session, limits=get_limits(),
         model=model, bg_manager=bg_manager, persist_barrier=persist_barrier,
         inline_question=message if inline else "",
         knowledge_root=root,
     )
     if trigger == "user" and deps.knowledge_scope.strict and not root:
-        return await _evidence_turn(turn, message, started, thinking_level)
+        return await _evidence_turn(turn, message, events, thinking_level)
     spawn_tools = [] if wakeup_root else build_subagent_tools(turn)
     if strict:
         spawn_tools = [t for t in spawn_tools if t.name == "ask_knowledge_agent"]
@@ -623,6 +505,8 @@ async def run_turn(
             instructions = km.RULE + "仅在指定资料内查证，每个正文段落附本次真实 [cN]。不调用外部工具。"
         if inline:
             instructions += "\n须查证用户原句中每个 @ 目标，文件按首次出现顺序分配 f1、f2 等。"
+            if not strict:
+                instructions += "\n查证完成再回答。资料事实按空行分段，每段标本轮 [cN]；目录不标片段。独立分析与资料事实分开。"
         if root.failure:
             instructions += "\n直查不可用。" + ("禁止换路。" if root.blocked else "可同范围委托。")
     elif wakeup_root:
@@ -655,6 +539,7 @@ async def run_turn(
 
     # SDK 新版拒绝 model_settings=None；无思考适配时给空 ModelSettings（=模型默认行为）
     settings = build_model_settings(model, thinking_level) or ModelSettings()
+    settings.preserve_raw_usage = True
     if inline and not root:
         settings.tool_choice = "ask_knowledge_agent"
     tools = homepage_tools + spawn_tools + external_tools
@@ -663,7 +548,7 @@ async def run_turn(
         name="folio-homepage",
         instructions=instructions + (EXTERNAL_TOOLS_PROMPT if external_tools else ""),
         model=get_chat_model(model),
-        tools=_budgeted_tools(tools, root, guarded, timings) if root else tools,
+        tools=_budgeted_tools(tools, root, timings) if root else tools,
         model_settings=settings,
     )
 
@@ -682,212 +567,29 @@ async def run_turn(
     if strict or wakeup_root:
         input_items = message
 
-    bridge = _StreamBridge(send)
-    tool_calls_count = 0
-    tool_meta: Dict[str, Dict[str, Any]] = {}
-    # 落库用工具记录（UI 回放）：completed 事件时从 meta+output 合成
-    tool_records: List[Dict[str, Any]] = []
-    dispatched_subagent_ids: List[str] = []
-    # 已到齐、还没发 message.done 的那条助手消息。消息到齐时看不出是不是本轮的最后
-    # 一条（后面可能还有工具调用），先攥着：下一条消息或工具调用到来时才发。
-    # 最后一条在流结束后发，正文没带引用标记时把本轮带回的引用都给它（前端平铺）。
-    held_message: Optional[Dict[str, Any]] = None
-    final_citations: List[Dict[str, Any]] = []
-
-    def _turn_fallback() -> List[Dict[str, Any]]:
-        """最后一条消息一个标记都没带时的兜底引用来源（前端平铺成"参考来源"）。
-
-        后台模式下，本轮进行途中才完成的其他后台任务还没汇报给模型，不算本轮的来源；
-        只有唤醒轮预置的 seed（即本批要汇报的结果带回的引用）才作数。
-        """
-        if root:
-            return [] if root.blocked else list(root.sources)
-        if bg_manager is not None:
-            return list(seed_citations or [])
-        return session.citations.turn_citations()
-
-    async def flush_message(*, final: bool = False) -> None:
-        nonlocal held_message, final_citations
-        if held_message is None:
-            return
-        data, held_message = held_message, None
-        # 正文里引用到的资料（[cN] 标记 → 引用对象），随 message.done 给前端渲染引用 chip
-        text = data.pop("text")
-        citations = session.citations.resolve(text)
-        if root:
-            citations = [c for c in citations if c in root.sources and not root.blocked]
-        if final:
-            citations = citations or _turn_fallback()
-            final_citations = citations
-            if deps.web_sources:
-                data["web_sources"] = list(deps.web_sources.values())
-        if citations:
-            data["citations"] = citations
-        await send(make_frame(ServerFrameType.MESSAGE_DONE, **data))
-
+    evidence = AnswerEvidence(turn, report=bool(wakeup_root), seed=seed_citations)
+    tool_events = ToolEvents(turn, events, timings)
     result = Runner.run_streamed(agent, input_items, context=deps, max_turns=MAX_TURNS, hooks=timings)
-    async for ev in result.stream_events():
-        if isinstance(ev, RawResponsesStreamEvent):
-            if not guarded:
-                await bridge.feed(ev)
-        elif isinstance(ev, RunItemStreamEvent):
-            if ev.name == "tool_called":
-                if guarded:
-                    held_message = None
-                else:
-                    await flush_message()
-                # ToolCallItem 的 name/arguments 在 raw_item（FunctionCall）上
-                raw = getattr(ev.item, "raw_item", None)
-                name = getattr(raw, "name", "") or "?"
-                call_id = getattr(raw, "call_id", "") or getattr(ev.item, "call_id", "")
-                args = getattr(raw, "arguments", "") or ""
-                if strict:
-                    args = "{}"
-                elif root and name in km.NAMES:
-                    args = km.trace_args(args, root.validators.get(name))
-                if call_id:
-                    tool_meta[call_id] = {"name": name, "args": args, "t0": time.monotonic()}
-                    await send(make_frame(ServerFrameType.TOOL_CALL_STARTED, id=call_id, name=name))
-                    if is_subagent_tool(name):
-                        # 子 agent 的调用：时间线上多一行它的过程（吉祥物 + 步骤）
-                        task = ("核对资料" if strict else message if inline and not root
-                                and name == "ask_knowledge_agent" else task_text(name, args))
-                        started_payload: Dict[str, Any] = {"id": call_id, "name": name, "task": task}
-                        if bg_manager is not None:
-                            invocation_mono = time.monotonic()
-                            started_at_ms = int(time.time() * 1000)
-                            bg_manager.prepare(call_id, started_at_ms, invocation_mono)
-                            started_payload["started_at"] = started_at_ms
-                        else:
-                            spawn_bridge.begin(call_id, name, task)
-                        await send(make_frame(ServerFrameType.SUBAGENT_STARTED, **started_payload))
-            elif ev.name == "tool_output":
-                raw = getattr(ev.item, "raw_item", None)
-                call_id = getattr(ev.item, "call_id", "") or getattr(raw, "call_id", "")
-                now = time.monotonic()
-                meta = tool_meta.pop(call_id, None) or {"name": "?", "args": "", "t0": now}
-                output = getattr(raw, "output", None) or getattr(ev.item, "output", "")
-                # UI and replay share one projection, independent of the model's next-turn history.
-                direct = meta["name"] in km.NAMES
-                if strict:
-                    brief = "严格模式已隐藏调用详情"
-                elif direct:
-                    brief = km.trace_result(output, root.sources) if root else "知识操作结束"
-                else:
-                    brief = str(output)[:2000]
-                # 耗时取工具真正执行的时长（钩子记的）；没记到时退回"调用事件 → 结果事件"
-                #（0 毫秒是有效值，不能用 or 判断）
-                measured = timings.ms.pop(call_id, None)
-                time_ms = measured if measured is not None else int((time.monotonic() - meta["t0"]) * 1000)
-                start_offset_ms = timings.start_offsets_ms.pop(call_id, None)
-                record_extra: Dict[str, Any] = {}
-                if is_subagent_tool(meta["name"]):
-                    if bg_manager is not None:
-                        if root and meta["name"] == "ask_knowledge_agent" and root.delegated != call_id:
-                            await bg_manager.reject(call_id, meta["name"], "核对资料")
-                        rejected = bg_manager.take_rejected(call_id)
-                        if rejected is not None:
-                            # 额度拒绝已在 dispatch 时发出 subagent.done，这里只随记录落库
-                            record_extra["subagent"] = rejected
-                        else:
-                            # 后台非阻塞：不发 subagent.done（由后台任务结束时异步发），
-                            # 这里先落当前快照（running 或极快任务已完成的终态）
-                            snap = bg_manager.snapshot_for_turn_record(call_id)
-                            if snap is not None:
-                                record_extra["subagent"] = snap
-                                dispatched_subagent_ids.append(call_id)
-                    else:
-                        # 同步模式：同一 id，先于 tool_call.completed 发
-                        record = spawn_bridge.take(call_id)
-                        if strict:
-                            record = {**record, "question": "核对资料", "answer": "", "steps": [], "citations": []}
-                        await send(make_frame(ServerFrameType.SUBAGENT_DONE, id=call_id, **record))
-                        record_extra["subagent"] = record
-                await send(
-                    make_frame(
-                        ServerFrameType.TOOL_CALL_COMPLETED,
-                        id=call_id,
-                        name=meta["name"],
-                        args=meta["args"] if direct else meta["args"][:500],
-                        result_brief=brief,
-                        time_ms=time_ms,
-                        start_offset_ms=start_offset_ms,
-                    )
-                )
-                tool_calls_count += 1
-                # 落库记录：arguments 解析为 dict（历史回放前端直接消费）
-                try:
-                    parsed_args: Dict[str, Any] = (
-                        json.loads(meta["args"])
-                        if isinstance(meta["args"], str) and meta["args"].strip()
-                        else {}
-                    )
-                except Exception:  # noqa: BLE001 —— 参数留原文
-                    parsed_args = {"_raw": str(meta["args"])[:2000]}
-                tool_records.append(
-                    {
-                        "id": call_id,
-                        "name": meta["name"],
-                        "arguments": parsed_args,
-                        "result_brief": brief,
-                        "time_ms": time_ms,
-                        "start_offset_ms": start_offset_ms,
-                        **record_extra,
-                    }
-                )
-            elif ev.name == "message_output_created":
-                if not guarded:
-                    await flush_message()
-                held_message = {
-                    "role": "assistant",
-                    "finish_reason": "stop",
-                    "time_ms": int((time.monotonic() - started) * 1000),
-                    "text": message_text(ev.item),
-                }
-
-    # 流已结束：攥着的那条就是本轮最后一条助手消息
-    review = None
-    if guarded:
-        answer, final_citations, review = await _checked_answer(
-            turn, (held_message or {}).get("text", ""), _turn_fallback(), wakeup_root,
-        )
-        await send(make_frame(ServerFrameType.CONTENT_DELTA, text=answer))
-        await send(make_frame(ServerFrameType.MESSAGE_DONE, role="assistant", finish_reason="stop",
-                              citations=final_citations, web_sources=list(deps.web_sources.values()),
-                              time_ms=int((time.monotonic()-started)*1000)))
-    else:
-        await flush_message(final=True)
-    # 最后一步没有正文（少见）时没有帧可带，引用只落库
-    if not guarded:
-        final_citations = final_citations or _turn_fallback()
-
-    # 若流结束前有极快后台任务已完成，刷新落库记录里的最新快照，避免落旧的 running 态
-    if bg_manager is not None and dispatched_subagent_ids:
-        for tc in tool_records:
-            cid = tc.get("id")
-            if cid in dispatched_subagent_ids:
-                latest = bg_manager.snapshot_for_turn_record(cid)
-                if latest is not None:
-                    tc["subagent"] = latest
+    review = await events.consume(result, tool_events, evidence, partial(_review, turn, events))
+    tool_events.refresh_background()
 
     # 会话推进：SDK 的完整对话（含工具轮）作为下一轮 input；
     # 附件轮的图片 part 置换为文字占位（D12，base64 不进后续轮与落库 items）
-    if guarded:
+    if evidence.requires_check or evidence.rejected:
+        history = list(session.history)
         if not wakeup_root:
-            session.history.append({"role": "user", "content": message})
-        session.history.append({"type": "message", "role": "assistant", "content": answer})
+            history.append({"role": "user", "content": message})
+        history.append({"type": "message", "role": "assistant", "content": events.answer})
     else:
         history = _sanitize_history_images(result.to_input_list(), attachments)
         if root:
-            direct_ids = {tc["id"] for tc in tool_records if tc["name"] in km.NAMES}
+            direct_ids = {tc["id"] for tc in tool_events.records if tc["name"] in km.NAMES}
             for item in history[session.persisted_count:]:
                 if item.get("call_id") in direct_ids:
                     if item.get("type") == "function_call_output":
                         item["output"] = "知识操作结束，后续轮次须重新查证。"
                     elif item.get("type") == "function_call":
                         item["arguments"] = "{}"
-        session.history = history
-
     usage = result.context_wrapper.usage
     model_requests = len(getattr(result, "raw_responses", ())) or getattr(usage, "requests", 0)
     metrics = _request_stats(review)
@@ -896,33 +598,30 @@ async def run_turn(
         extra_usage = getattr(getattr(review, "context_wrapper", None), "usage", None)
         if usage and extra_usage:
             usage.add(extra_usage)
-    rounds = len({getattr(i, "type", "") for i in session.history} & {"tool_call", "function_call"}) or 1
     # 帧序：usage 先于 turn.done——前端 turn.done 处理器会清 inflightId，
     # usage 排在后面会 patch 落空（实时轮 tokens/缓存% 不显示的存量时序 bug）
+    usage_dict = None
     if usage:
-        await send(
-            make_frame(
-                ServerFrameType.USAGE,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                total_tokens=usage.total_tokens,
-                cached_tokens=_cached_tokens(usage),
-            )
-        )
-    await send(
-        make_frame(
-            ServerFrameType.TURN_DONE,
-            rounds=rounds,
-            model_requests=model_requests,
-            knowledge_version="mcp_v1" if root or wakeup_root else "legacy",
+        usage_dict = {
+            "model_requests": model_requests,
             **metrics,
-            tool_calls_count=tool_calls_count,
-            time_ms=int((time.monotonic() - started) * 1000),
-        )
-    )
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "total_tokens": usage.total_tokens,
+            "cached_tokens": _cached_tokens(usage),
+            "requested_level": thinking_level or None,
+            "effective_effort": settings.reasoning.effort if settings.reasoning else None,
+            "reasoning_events": events.reasoning_events,
+            "reasoning_tokens": _reasoning_tokens(result.raw_responses),
+        }
+    await events.finish(usage_dict, rounds=1, model_requests=model_requests, **metrics,
+                        knowledge_version="mcp_v1" if root or wakeup_root else "legacy",
+                        tool_calls_count=len(tool_events.records))
+    # Only a completed turn may advance the next request's model context.
+    session.history = history
     logger.info(
         f"turn done: session={session.session_id} user={deps.user_id} trigger={trigger} "
-        f"tools={tool_calls_count} wall={int((time.monotonic() - started) * 1000)}ms"
+        f"tools={len(tool_events.records)} wall={int((time.monotonic() - started) * 1000)}ms"
     )
 
     # ===== 落库载荷：本轮新增 items 切片（persisted_count 前缀已入库）=====
@@ -946,39 +645,26 @@ async def run_turn(
         else:
             assistant_items = new_items
 
-    assistant_content = _extract_assistant_text(assistant_items)
-
-    usage_dict: Optional[Dict[str, Any]] = None
-    if usage:
-        usage_dict = {
-            "model_requests": model_requests,
-            **metrics,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "total_tokens": usage.total_tokens,
-            "cached_tokens": _cached_tokens(usage),
-        }
-
     return TurnRecord(
         session_id=session.session_id,
         user_id=deps.user_id,
         user_item=user_item,
         assistant_items=assistant_items,
-        assistant_content=assistant_content,
+        assistant_content=events.answer,
         root_turn_id=root.id if root else wakeup_root,
         knowledge_version="mcp_v1" if root or wakeup_root else None,
-        thinking=bridge.thinking,
-        thinking_ms=bridge.thinking_ms,
-        tool_calls=tool_records,
+        trace=events.trace,
+        thinking_ms=events.thinking_ms,
+        tool_calls=tool_events.records,
         usage=usage_dict,
         finish_reason="stop",
         model=model or None,
         thinking_level=thinking_level or None,
         # 消息里的文件引用带来的附件只进本轮上下文，不记进消息行（气泡里是行内引用）
         attachments=[a for a in (attachments or []) if not a.get("mentioned")],
-        citations=final_citations,
+        citations=events.citations,
         trigger=trigger,
-        dispatched_subagent_ids=dispatched_subagent_ids,
+        dispatched_subagent_ids=tool_events.dispatched,
         knowledge_scope=deps.knowledge_scope.snapshot(),
         web_sources=list(deps.web_sources.values()),
     )

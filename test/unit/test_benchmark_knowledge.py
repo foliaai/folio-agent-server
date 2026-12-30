@@ -35,6 +35,9 @@ def test_direct_sample(strict):
     t = Timeline()
     t.feed("turn.started", {"trigger": "user", "knowledge_scope": {"strict": strict}}, 1)
     t.feed("tool_call.started", {"name": "mcp_folio_knowledge__list_documents"}, 2)
+    if not strict:
+        t.feed("content.delta", {"text": "not final"}, 3)
+        t.feed("content.reset", {}, 4)
     t.feed("content.delta", {"text": "private"}, 5)
     t.feed("message.done", {"citations": [{"preview": "private"}]}, 6)
     t.feed("usage", {"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}, 7)

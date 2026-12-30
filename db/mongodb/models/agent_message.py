@@ -98,6 +98,10 @@ class UsageRecord(PydanticBaseModel):
     http_retries: Optional[int] = None
     review_requests: Optional[int] = None
     review_tokens: Optional[int] = None
+    requested_level: Optional[str] = None
+    effective_effort: Optional[str] = None
+    reasoning_events: int = 0
+    reasoning_tokens: Optional[int] = None
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
@@ -115,7 +119,7 @@ class AgentMessage(BaseDocument):
     角色与字段约定
     --------------
     - ``role=user``      : ``content`` 为用户输入；``items``=[user item]
-    - ``role=assistant`` : ``content``=最终正文；``thinking``/``thinking_ms``；
+    - ``role=assistant`` : ``content``=最终正文；``trace``/``thinking_ms``；
                            ``tool_calls``=本轮全部工具记录；``usage``；
                            ``items``=本轮 LLM 侧全部原生 input items
     - ``role=summary``   : M3 上下文压缩预留
@@ -147,7 +151,7 @@ class AgentMessage(BaseDocument):
     trigger: Optional[Literal["user", "subagent"]] = Field(
         None, description="触发来源（subagent=后台子任务完成后自动唤醒）"
     )
-    thinking: Optional[str] = Field(None, description="思考链全文")
+    trace: List[Dict[str, Any]] = Field(default_factory=list, description="按发布顺序记录思考、工具引用和过程文字，最终回答在 content")
     thinking_ms: Optional[float] = Field(None, description="思考墙钟耗时（毫秒）")
     tool_calls: List[ToolCallEntry] = Field(default_factory=list, description="工具调用记录")
     usage: Optional[UsageRecord] = Field(None, description="本轮 token 用量")

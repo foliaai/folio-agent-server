@@ -72,7 +72,7 @@ def _text_turn(text):
     return [_chunk({"role": "assistant", "content": text}), _chunk({}, finish="stop")]
 
 
-def _sse(chunks):
+def _sse(chunks, *, reasoning_tokens=None):
     usage = {
         "id": "chatcmpl-test",
         "object": "chat.completion.chunk",
@@ -81,6 +81,8 @@ def _sse(chunks):
         "choices": [],
         "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
     }
+    if reasoning_tokens is not None:
+        usage["usage"]["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
     return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n"
 
 
@@ -125,7 +127,6 @@ def make_turn():
         frames.append(frame)
 
     turn = TurnContext(
-        send=send,
         bridge=SubagentBridge(send),
         deps=ToolDeps(user_id="u-alice"),
         session=SessionState(session_id="s"),

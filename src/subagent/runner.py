@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional
 
 from loguru import logger
 
-from src.subagent.bridge import SendFn, SubagentBridge
+from src.subagent.bridge import SubagentBridge
 from src.subagent.guardrails import SubagentLimits
 from src.subagent.profile import BUILTIN_PROFILES, SubagentProfile, is_subagent_tool
 from src.tools.registry import ToolDeps
@@ -42,7 +42,6 @@ InvokeFn = Callable[[Any, str], Awaitable[str]]
 class TurnContext:
     """一轮对话里，子 agent 的执行器要用到的东西"""
 
-    send: SendFn
     bridge: SubagentBridge
     deps: ToolDeps
     session: "SessionState"

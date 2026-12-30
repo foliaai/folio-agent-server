@@ -7,7 +7,7 @@
 
 import pytest
 
-from src.runtime.citations import CitationRegistry, drop_nav_marks
+from src.runtime.citations import CitationRegistry, cited_evidence, drop_nav_marks
 
 
 def cite(alias: str, file_name: str) -> dict:
@@ -42,13 +42,12 @@ def test_unmatched_markers_are_left_alone():
     assert batch.renumber("见 [c7]。") == "见 [c7]。"
 
 
-def test_resolve_follows_markers_in_order_and_dedupes():
-    reg = CitationRegistry()
-    reg.begin_turn()
-    reg.register([cite("c1", "A.pdf"), cite("c2", "B.pdf"), cite("c3", "C.pdf")])
-    out = reg.resolve("先看 [c3]，再看 [c1]，又提到 [C3]；[c9] 和 [c12] 查不到")
+def test_cited_evidence_preserves_order_and_rejects_partial_matches():
+    sources = [dict(cite("c1", "A.pdf"), chunk_id="a"), dict(cite("c3", "C.pdf"), chunk_id="c")]
+    out = cited_evidence("先看 [c3]，再看 [c1]，又提到 [C3]", sources)
     assert [c["file_name"] for c in out] == ["C.pdf", "A.pdf"]
-    assert reg.resolve("没有标记") == []
+    assert cited_evidence("[c3] 和 [c9]", sources) == []
+    assert cited_evidence("没有标记", sources) == []
 
 
 def test_begin_turn_clears_only_this_turn():
@@ -61,11 +60,11 @@ def test_begin_turn_clears_only_this_turn():
     assert [c["alias"] for c in reg.turn_citations()] == ["c2"], "会话级编号不回退"
 
 
-def test_rebuild_after_restart_keeps_objects_and_continues_numbering():
+def test_rebuild_after_restart_restores_only_numbering():
     # 已落库的引用是登记时重排过的：会话内编号不重复，各批接在一起
     reg = CitationRegistry()
     reg.rebuild([[cite("c1", "A.pdf"), cite("c2", "B.pdf")], [cite("c3", "C.pdf")], [], None])
-    assert [c["file_name"] for c in reg.resolve("[c2] 和 [c3]")] == ["B.pdf", "C.pdf"]
+    assert reg.turn_citations() == []
     reg.begin_turn()
     again = reg.register([cite("c1", "D.pdf")])
     assert again.items[0]["alias"] == "c4"

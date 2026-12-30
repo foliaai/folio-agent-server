@@ -49,9 +49,8 @@
 | `session.state` | `{session_id, turn_running, turn_trigger?, subagents}` | agent-server 专属：应答 `session.subscribe`，下发当前会话是否正在生成主回复及所有运行中后台子智能体的实时快照 `{id, name, question, status, steps, phase?, started_at}` |
 | `thinking.delta` | `{session_id?, text}` | 思考链增量。（agent-server 实现注记，12-08：SDK 的思考增量有 `ResponseReasoningSummaryTextDeltaEvent` 和 `ResponseReasoningTextDeltaEvent` 两种事件，流桥都转成本帧；默认模型 deepseek 走的是后一种） |
 | `content.delta` | `{session_id?, text}` | 正文增量。一轮里可以有多条消息：`message.done` 之前的增量属于同一条，前端一条一条分开排（调用工具之前说的话画在它后面的轨道上面） |
-| `tool_call.started` | `{session_id?, index?, id, name}` | 工具调用开始 |
-| `tool_call.args_delta` | `{session_id?, index?, id, text}` | 参数 JSON 增量 |
-| `tool_call.completed` | `{session_id?, id, name, args, result_brief, time_ms}` | 工具执行完成（args 截断 500 字符、result_brief 截断 2000 字符）；子智能体工具在异步派发返回句柄时即完成该工具调用，不等待后台任务结束 |
+| `tool_call.started` | `{session_id?, id, name}` | 使用真实调用 ID 开始；不下发 SDK 生成的未关联参数片段 |
+| `tool_call.completed` | `{session_id?, id, name, args, result_brief, time_ms, start_offset_ms?}` | 同一 ID 的工具完成；`args` 是回放 `arguments` 对象的 JSON 字符串，敏感字段脱敏，严格模式为 `"{}"`，超出 16384 字符仅显示截断标记和原长度。子智能体异步派发返回句柄时即完成该工具调用，不等待后台任务结束 |
 | `message.done` | `{session_id?, message_id?, role, finish_reason, usage?, time_ms, citations?}` | 一条 assistant 消息完成。`citations` 是 agent-server 专属的可选字段：正文里被 `[cN]` 引用到的引用对象（形状见 `subagent.done`）。本轮最后一条消息在流结束后才发；它正文里一个标记都没有、但本轮（含唤醒批次）子 agent 带回了引用时，带上本轮的全部引用（前端平铺成"参考来源"）。没有引用时不带这个字段 |
 | `turn.done` | `{session_id?, rounds, tool_calls_count, time_ms, ...}` | 一轮结束 |
 | `usage` | `{session_id?, input_tokens, output_tokens, total_tokens, cached_tokens}` | token 用量（agent-server）；先于 `turn.done` 发出 |

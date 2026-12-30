@@ -9,12 +9,15 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from agents import RunItemStreamEvent, Runner, set_tracing_disabled
+from agents import RunItemStreamEvent, Runner, function_tool, set_tracing_disabled
 from agents.tool_context import ToolContext
 
-from api.routes.v1.sessions import _build_segments, _to_message_item
+from api.routes.v1.sessions import _to_message_item
 from db.mongodb.models.agent_message import AgentMessage, SubagentRecordEntry, ToolCallEntry
 from db.mongodb.repositories.agent_message_repo import AgentMessageRepository
+from src.client.llm import get_litellm_registry
+from src.client.llm.registry import ThinkingModelSpec
+from src.client.llm.thinking_adapter import infer_thinking_level_map
 from src.runtime import agent_loop
 from src.runtime.agent_loop import SessionState
 from src.runtime.knowledge_scope import KnowledgeScope
@@ -30,6 +33,7 @@ from test.unit.test_subagent_local import (
     _FakeGateway,
     _call_delta,
     _chunk,
+    _sse,
     _text_turn,
     _tool_call_turn,
     install as install_local,
@@ -132,6 +136,13 @@ class _ScriptedRun:
             else list(self.input_items)
         )
         return first + self.items
+
+
+@pytest.fixture(autouse=True)
+def isolate_knowledge_transport(monkeypatch):
+    # Never let the container's development settings dispatch a test to real services.
+    for name in ("KNOWLEDGE_PATH", "KNOWLEDGE_USER_ALLOWLIST", "KNOWLEDGE_SESSION_ALLOWLIST"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -275,9 +286,8 @@ async def test_background_dispatch_does_not_block_main_chat_and_auto_wakes_up(en
     assert t3_record.citations == [cite("c1", "FastSegFormer.pdf")]
     assert t3_record.assistant_items[0]["role"] == "user", "LLM 上下文保留系统通知 user item"
     assert "[系统通知：以下后台任务已结束" in t3_record.assistant_items[0]["content"]
-    # 回放 _build_segments 自动忽略其中的 role=user 通知项，不产生假用户气泡
-    fake_row = SimpleNamespace(role="assistant", items=t3_record.assistant_items, content=t3_record.assistant_content)
-    assert _build_segments(fake_row) == [{"kind": "text", "id": "msg-1", "final": True}]
+    assert t3_record.trace == []
+    assert "[系统通知" not in t3_record.assistant_content
     await rt.shutdown()
 
 
@@ -593,7 +603,7 @@ def test_ws_protocol_and_models_support_new_frames_and_statuses():
     assert "trigger" in AgentMessage.model_fields
     row = SimpleNamespace(
         id="agentmsg_1", session_id="s1", role="assistant", trigger="subagent", content="汇报",
-        thinking=None, thinking_ms=None, tool_calls=[ToolCallEntry(id="p1", name="ask_knowledge_agent", subagent=entry)],
+        trace=[{"kind": "tool", "id": "p1"}], thinking_ms=None, tool_calls=[ToolCallEntry(id="p1", name="ask_knowledge_agent", subagent=entry)],
         usage=None, attachments=[], finish_reason="stop", create_time=None, items=[], citations=[],
     )
     item = _to_message_item(row)
@@ -674,6 +684,284 @@ def _search_batch(*queries):
     return [_chunk({"role": "assistant", "tool_calls": calls}), _chunk({}, finish="tool_calls")]
 
 
+async def test_inline_streams_cited_paragraphs_before_completion(env, monkeypatch, knowledge_gateway):
+    """AC-AGT-007: reasoning streams independently of paragraph and citation checks."""
+    rt, frames, _ = make_runtime(env)
+    release = asyncio.Event()
+    prefix = "## 对比\n\n第一项[c1]。\n\n"
+    tail = "第二项[c1]。"
+
+    class DelayedAnswer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for delta in ({"role": "assistant", "reasoning_content": "对比两项。"},
+                          {"content": "## 对比\n\n"}, {"content": "第一项[c"},
+                          {"content": "1]。\n"}, {"content": "\n"}):
+                yield f"data: {json.dumps(_chunk(delta))}\n\n".encode()
+            await release.wait()
+            yield _sse([_chunk({"content": tail}), _chunk({}, finish="stop")]).encode()
+
+    gateway = _FakeGateway(
+        [_chunk({"role": "assistant", "reasoning": "查询资料。"}), *_search_batch("one")],
+        lambda: httpx.Response(200, stream=DelayedAnswer(), headers={"content-type": "text/event-stream"}),
+    )
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 对比", auth_token="user-test",
+                                 model="deepseek/deepseek-v4.1-flash", thinking_level="low")
+        await wait_until(lambda: any(f["type"] == "content.delta" for f in frames))
+        deltas = [f["data"] for f in frames if f["type"] == "content.delta"]
+        assert deltas[0]["text"] == prefix and deltas[0]["citations"][0]["alias"] == "c1"
+        assert [(f["type"], f["data"].get("text")) for f in frames
+                if f["type"] in {"thinking.delta", "tool_call.started", "content.delta"}] == [
+            ("thinking.delta", "查询资料。"), ("tool_call.started", None),
+            ("thinking.delta", "对比两项。"), ("content.delta", prefix),
+        ]
+        assert not env.persisted_turns
+        release.set()
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert len(gateway.requests) == 2
+        assert all(p["reasoning_effort"] == "low" and p["thinking"]["type"] == "enabled"
+                   for p in gateway.requests)
+        assert [f["data"]["text"] for f in frames if f["type"] == "content.delta"] == [prefix, tail]
+        assert record.assistant_content == prefix + tail
+        assert sum(f["type"] == "turn.done" for f in frames) == 1
+        assert record.thinking_ms is not None
+        assert not any(f["type"] == "tool_call.args_delta" for f in frames)
+        for text in ("查询资料。", "对比两项。"):
+            assert text not in str(rt.session.history) + str(record.assistant_items)
+        assert "private-grant" not in str(frames) + str(record)
+        usage, = [f["data"] for f in frames if f["type"] == "usage"]
+        assert usage["thinking_ms"] == record.thinking_ms
+        assert usage["reasoning_tokens"] is None
+        assert usage["reasoning_events"] == 2
+        assert usage["effective_effort"] == usage["requested_level"] == "low"
+        monkeypatch.setattr(AgentMessage, "get_pymongo_collection", classmethod(lambda cls: None))
+        replay = AgentMessage.model_validate(dict(
+            _id="agentmsg_test", session_id="s", user_id="u", role="assistant",
+            content=record.assistant_content, items=record.assistant_items, usage=record.usage,
+            trace=record.trace, thinking_ms=record.thinking_ms, tool_calls=record.tool_calls,
+            knowledge_version="mcp_v1",
+        ))
+        message = _to_message_item(replay)
+        assert message["content"] == prefix + tail
+        assert message["thinking_ms"] == usage["thinking_ms"]
+        assert message["usage"]["reasoning_events"] == 2
+        assert [(s["kind"], s.get("text")) for s in message["trace"]] == [
+            ("thinking", "查询资料。"), ("tool", None), ("thinking", "对比两项。"),
+        ]
+    finally:
+        release.set()
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("level", ["high", "off"])
+async def test_inline_overview_trace_follows_provider(env, monkeypatch, knowledge_gateway, level):
+    """AC-AGT-009: the catalog path uses the same events as ordinary replies."""
+    # The UI selects a model from the Model Lake catalog; emulate its reasoning_effort declaration offline.
+    model = "deepseek/deepseek-v4.1-flash"
+    spec = ThinkingModelSpec(reasoning=True, supports_thinking_effort=True,
+                             thinking_level_map=infer_thinking_level_map(model))
+    monkeypatch.setattr(get_litellm_registry(), "_thinking_models", {model: spec})
+    call = _call_delta(0, call_id="overview", name=km.PREFIX + "get_knowledge_base_overview", arguments="{}")
+    first = [_chunk({"role": "assistant", "tool_calls": [call]}), _chunk({}, finish="tool_calls")]
+    second = _text_turn("1 个文档。")
+    if level == "high":
+        first.insert(0, _chunk({"role": "assistant", "reasoning_content": "查目录"}))
+        second.insert(0, _chunk({"role": "assistant", "reasoning_content": "核对总数"}))
+    gateway = _FakeGateway(first, second)
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 有多少文档？", auth_token="user-test",
+                                 model="openai/" + model, thinking_level=level)
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert len(gateway.requests) == 2 and len(knowledge_gateway) == 3
+        assert all(r["thinking"]["type"] == ("disabled" if level == "off" else "enabled")
+                   for r in gateway.requests)
+        assert all(r["reasoning_effort"] == ("none" if level == "off" else level) for r in gateway.requests)
+        expected = ["查目录", "核对总数"] if level == "high" else []
+        assert [f["data"]["text"] for f in frames if f["type"] == "thinking.delta"] == expected
+        assert [s["text"] for s in record.trace if s["kind"] == "thinking"] == expected
+        assert record.usage["reasoning_events"] == len(expected)
+        assert record.assistant_content == "1 个文档。"
+        assert "private-grant" not in str(record) + str(frames)
+        assert [f["type"] for f in frames[-3:]] == ["message.done", "usage", "turn.done"]
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("count", [0, 11])
+async def test_reported_reasoning_tokens_include_explicit_zero(env, monkeypatch, count):
+    """AC-AGT-008: no estimate or UI timer when the provider only returns usage."""
+    def reply():
+        data = _sse(_text_turn("ok"), reasoning_tokens=count)
+        return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
+
+    gateway = _FakeGateway(reply)
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="test")
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert record.usage["reasoning_tokens"] == count
+        assert record.usage["reasoning_events"] == 0 and record.thinking_ms is None
+        assert not any(f["type"] == "turn.phase" for f in frames)
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("mode, ending, valid", [
+    ("selected", "2]。", True),
+    ("selected", "1]。", False),
+    ("selected", "2]和[c99]。", False),
+    ("auto", "99]。", False),
+    ("off", "1]。", False),
+])
+async def test_non_inline_citations_are_turn_local(env, monkeypatch, knowledge_gateway, mode, ending, valid):
+    """AC-AGT-011: even a split marker must not bind to the previous turn or unrelated sources."""
+    rt, frames, _ = make_runtime(env)
+    rt.session.citations.rebuild([[cite("c1", "previous.pdf")]])
+    scope = KnowledgeScope(mode=mode) if mode != "selected" else KnowledgeScope(
+        mode=mode, knowledge_base_ids=("team",))
+    search = _call_delta(0, call_id="lookup", name=km.PREFIX + "search_knowledge_base",
+                         arguments='{"query_text":"test"}')
+    turns = [] if mode == "off" else [[_chunk({"role": "assistant", "tool_calls": [search]}),
+                                        _chunk({}, finish="tool_calls")]]
+    gateway = _FakeGateway(*turns, [
+        _chunk({"role": "assistant", "content": "结果["}), _chunk({"content": "c"}),
+        _chunk({"content": ending}), _chunk({}, finish="stop"),
+    ])
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    try:
+        await rt.start_user_turn(message="查询资料", knowledge_scope=scope, auth_token="user-test")
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        deltas = [f["data"] for f in frames if f["type"] == "content.delta"]
+        streamed = "".join(d["text"] for d in deltas)
+        assert "[c1]" not in streamed and "[c99]" not in streamed
+        assert "previous.pdf" not in str(frames) + str(record)
+        if valid:
+            assert streamed == record.assistant_content == "结果[c2]。"
+            assert [s["alias"] for s in record.citations] == ["c2"]
+            assert deltas[-1]["citations"] == record.citations
+        else:
+            assert not record.citations and "不足" in record.assistant_content
+            assert "[c1]" not in str(record.assistant_items) and "[c99]" not in str(record.assistant_items)
+            assert deltas[-1]["text"] == record.assistant_content
+    finally:
+        await rt.shutdown()
+
+
+async def test_normal_narration_rejects_stale_alias_without_blocking_plain_text(env):
+    rt, frames, _ = make_runtime(env)
+    rt.session.citations.rebuild([[cite("c1", "previous.pdf")]])
+    _QueueScriptedRunner.reset([("旧资料[c1]", []), ("普通回答，没有引用。", [])])
+    try:
+        await rt.start_user_turn(message="继续")
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert "[c1]" not in str(frames) + str(record)
+        assert record.assistant_content == "普通回答，没有引用。"
+        assert not record.citations and not record.tool_calls
+    finally:
+        await rt.shutdown()
+
+
+async def test_parallel_tool_arguments_use_real_ids_and_match_replay(env, monkeypatch):
+    """AC-AGT-012: the SDK streams arguments before it exposes usable call IDs."""
+    received = []
+
+    @function_tool
+    def measure(text: str, api_key: str) -> int:
+        """Measure a sample."""
+        received.append((text, api_key))
+        return len(text)
+
+    async def external(**kwargs):
+        return [measure]
+
+    args = {"a": "长文本" * 200, "b": "short"}
+    raw = [json.dumps({"text": value, "api_key": "private-key"}, ensure_ascii=False) for value in args.values()]
+    gateway = _FakeGateway([
+        _chunk({"role": "assistant", "tool_calls": [
+            _call_delta(i, call_id=key, name="measure", arguments=raw[i][:8]) for i, key in enumerate(args)]}),
+        _chunk({"tool_calls": [_call_delta(i, arguments=value[8:]) for i, value in enumerate(raw)]}),
+        _chunk({}, finish="tool_calls"),
+    ], _text_turn("完成"))
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "load_external_tools", external)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="计算长度")
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert sorted(received) == sorted((value, "private-key") for value in args.values())
+        events = [f for f in frames if f["type"].startswith("tool_call.")]
+        assert {f["data"]["id"] for f in events} == set(args)
+        assert "private-key" not in str(frames) + str(record.tool_calls)
+        for call in record.tool_calls:
+            pair = [f for f in events if f["data"]["id"] == call["id"]]
+            assert [f["type"] for f in pair] == ["tool_call.started", "tool_call.completed"]
+            assert json.loads(pair[-1]["data"]["args"]) == ToolCallEntry(**call).arguments
+            assert call["arguments"]["text"] == args[call["id"]]
+    finally:
+        await rt.shutdown()
+
+
+async def test_inline_late_invalid_reference_replaces_open_answer(env, monkeypatch, knowledge_gateway):
+    """An invalid suffix must not leave a stale partial answer or stale citation on replay."""
+    gateway = _FakeGateway(_search_batch("first"), [
+        _chunk({"role": "assistant", "content": "资料[c1]。\n\n"}),
+        _chunk({"content": "PRIVATE_INVALID[c2]。"}), _chunk({}, finish="stop"),
+    ])
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 分析", auth_token="user-test")
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert not record.citations and "不足" in record.assistant_content
+        text = [f for f in frames if f["type"].startswith("content.")]
+        assert [f["type"] for f in text] == ["content.delta", "content.reset", "content.delta"]
+        assert text[-1]["data"]["text"] == record.assistant_content
+        assert "PRIVATE_INVALID" not in str(frames) + str(record)
+    finally:
+        await rt.shutdown()
+
+
+@pytest.mark.parametrize("strict", [False, True])
+async def test_unverified_stream_never_exposes_draft(env, monkeypatch, knowledge_gateway, strict):
+    """AC-AGT-002/003: never publish invalid answers; strict reasoning stays private."""
+    parts = [_chunk({"role": "assistant", "reasoning_content": "检查引用。"}),
+             _chunk({"content": "PRIVATE_DRAFT[c99]\n\n"}), _chunk({}, finish="stop")]
+    gateway = _FakeGateway(_search_batch("first"), parts)
+    monkeypatch.setattr(agent_loop, "Runner", Runner)
+    monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="[@库](kb://team) 内容", auth_token="user-test",
+                                 knowledge_scope=KnowledgeScope(mode="auto", strict=strict))
+        await wait_until(lambda: env.persisted_turns)
+        record = env.persisted_turns[0][1]
+        assert "不足" in record.assistant_content
+        assert "PRIVATE_DRAFT" not in str(frames) + str(record) + str(rt.session.history)
+        assert ("检查引用。" in str(frames)) == (not strict)
+        assert ("检查引用。" in str(record)) == (not strict)
+        assert "检查引用。" not in str(rt.session.history)
+        assert record.thinking_ms is not None
+    finally:
+        await rt.shutdown()
+
+
 @pytest.mark.parametrize("case", ["position", "parallel", "serial"])
 async def test_mcp_complex_query_finishes_with_current_evidence(env, monkeypatch, knowledge_gateway, case):
     """AC-AGT-002: bad positions and parallel oversubscription must not poison a valid root."""
@@ -721,7 +1009,8 @@ async def test_mcp_complex_query_finishes_with_current_evidence(env, monkeypatch
 @pytest.mark.parametrize(("query", "reason"), [("revoked", "权限"), ("quota", "预算")])
 async def test_mcp_server_rejection_after_valid_evidence(env, monkeypatch, knowledge_gateway, query, reason):
     """Only proactive local throttling allows synthesis. A server refusal remains terminal."""
-    gateway = _FakeGateway(_search_batch("first"), _search_batch(query), _text_turn("DRAFT_FACT[c1]"))
+    rejected = [_chunk({"role": "assistant", "reasoning_content": "DRAFT_FACT"}), *_text_turn("DRAFT_FACT[c1]")]
+    gateway = _FakeGateway(_search_batch("first"), _search_batch(query), rejected)
     monkeypatch.setattr(agent_loop, "Runner", Runner)
     monkeypatch.setattr(agent_loop, "get_chat_model", lambda model=None: gateway.model())
     rt, frames, _ = make_runtime(env)
@@ -1101,11 +1390,22 @@ async def test_selected_knowledge_then_off_during_background_run(env, monkeypatc
         await rt.shutdown()
 
 
-async def test_user_message_preempts_wakeup_reply_and_the_report_follows_afterwards(env):
+@pytest.mark.parametrize("mcp", [False, True])
+async def test_user_message_preempts_wakeup_reply_and_the_report_follows_afterwards(env, monkeypatch, request, mcp):
     """用户发言撞上自动唤醒回复：抢占它（不拒绝用户），没汇报完的结果在这一轮之后重新汇报"""
     gate_wakeup = asyncio.Event()
     gate_user = asyncio.Event()
-    env.aks_handlers = [_fast_result("结论", "A.pdf")]
+    if mcp:
+        request.getfixturevalue("knowledge_gateway")
+
+        async def task(client, root, question, call_id, on_event):
+            return AksTurnResult(answer="结论[c1]", coverage=[0], citations=[
+                dict(cite("c1", "A.pdf"), knowledge_base_id="team", file_id="a", document_id="d")
+            ])
+
+        monkeypatch.setattr(AksChatTurnClient, "task", task)
+    else:
+        env.aks_handlers = [_fast_result("结论", "A.pdf")]
     c1 = ("p1", "ask_knowledge_agent", json.dumps({"question": "查 A"}, ensure_ascii=False))
     _QueueScriptedRunner.reset(
         [("", [c1]), ("已派后台。", [])],
@@ -1115,7 +1415,8 @@ async def test_user_message_preempts_wakeup_reply_and_the_report_follows_afterwa
     )
 
     rt, frames, _ = make_runtime(env)
-    assert await rt.start_user_turn(message="查 A") is True
+    question = "[@库](kb://team) 查 A" if mcp else "查 A"
+    assert await rt.start_user_turn(message=question, auth_token="user-test") is True
     await wait_until(lambda: sum(1 for f in frames if f["type"] == "turn.done") == 1)
     await wait_until(lambda: len(_wakeup_starts(frames)) == 1 and rt._active_turn_trigger == "subagent")
 
@@ -1168,6 +1469,42 @@ async def test_stopping_the_wakeup_reply_keeps_results_for_the_next_user_message
     assert len(_wakeup_starts(frames)) == 1, "结果已并入上下文，不再另起汇报"
     assert rt.bg_manager.has_running() is False
     await rt.shutdown()
+
+
+async def test_stopped_generation_cannot_publish_into_its_successor(env, monkeypatch):
+    """AC-AGT-010: a provider may drain one more chunk while cancellation unwinds."""
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    original = _ScriptedRun.stream_events
+
+    async def stream(self):
+        if self.input_items == "旧请求":
+            try:
+                draining.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+        async for event in original(self):
+            yield event
+
+    monkeypatch.setattr(_ScriptedRun, "stream_events", stream)
+    _QueueScriptedRunner.reset([("迟到的正文", [])], [("当前正文", [])])
+    rt, frames, _ = make_runtime(env)
+    try:
+        await rt.start_user_turn(message="旧请求")
+        await asyncio.wait_for(draining.wait(), 2)
+        assert rt.stop_main_turn()
+        assert await rt.start_user_turn(message="新请求")
+        await wait_until(lambda: env.persisted_turns)
+        release.set()
+        await wait_until(lambda: rt._stopping_task is None)
+        assert [f["data"]["text"] for f in frames if f["type"] == "content.delta"] == ["当前正文"]
+        assert sum(f["type"] == "turn.done" for f in frames) == 1
+        assert "迟到的正文" not in str(env.persisted_turns) + str(rt.session.history)
+        assert frames[-1]["type"] == "turn.done"
+    finally:
+        release.set()
+        await rt.shutdown()
 
 
 async def test_message_sent_right_after_stop_is_accepted(env):
